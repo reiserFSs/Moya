@@ -142,9 +142,16 @@ function layerAncestors(layers, id, ancestors = []) {
   }
 }
 async function reeditTarget(doc, layer) {
-  for (const candidate of layerAncestors(doc.layers, layer.id) || []) {
-    const stored = await layerMetadata(candidate.id, doc.id);
-    if (stored) return { layer: candidate, stored };
+  const candidates = layerAncestors(doc.layers, layer.id) || [];
+  if (candidates.length) {
+    const results = await batch(candidates.map(candidate => ({
+      _obj: "get",
+      _target: [{ _property: "XMPMetadataAsUTF8" }, { _ref: "layer", _id: candidate.id }, { _ref: "document", _id: doc.id }],
+    })));
+    for (let i = 0; i < candidates.length; i++) {
+      const stored = parseMetadata(results[i] && results[i].XMPMetadataAsUTF8);
+      if (stored) return { layer: candidates[i], stored };
+    }
   }
   throw new Error("Select a Moya group or one of its layers to re-edit.");
 }
@@ -177,14 +184,11 @@ function preserveAppearance(old, placed, wasVisible) {
   placed.opacity = old.opacity;
   placed.visible = wasVisible;
 }
-async function layerMetadata(layerId, documentId) {
-  const [value] = await batch([{ _obj: "get", _target: [{ _property: "XMPMetadataAsUTF8" }, { _ref: "layer", _id: layerId }, { _ref: "document", _id: documentId }] }]);
-  return parseMetadata(value.XMPMetadataAsUTF8);
-}
 async function cleanFiles(current) {
-  for (const path of new Set([current.source, current.projectPath, current.source.replace(/\.tif$/, ".moya"), current.source.replace(/\.tif$/, ".moya.tif"), ...(current.resultPaths || [])].filter(Boolean))) {
+  const paths = new Set([current.source, current.projectPath, current.source.replace(/\.tif$/, ".moya"), current.source.replace(/\.tif$/, ".moya.tif"), ...(current.resultPaths || [])].filter(Boolean));
+  await Promise.all(Array.from(paths, async path => {
     try { await (await fileAt(path)).delete(); } catch (error) { console.log("Moya temporary file cleanup:", String(error)); }
-  }
+  }));
 }
 async function restoreLayer(current) {
   if (!current || !current.layerId) return;
@@ -196,8 +200,15 @@ async function restoreLayer(current) {
   }, { commandName: "Cancel Moya" });
 }
 async function cancel(current) {
-  try { await restoreLayer(current); }
-  finally { await cleanFiles(current); if (session === current) session = null; }
+  const [restored] = await Promise.allSettled([restoreLayer(current), cleanFiles(current)]);
+  if (session === current) session = null;
+  if (restored.status === "rejected") throw restored.reason;
+}
+async function cleanupFailed(current) {
+  await Promise.all([
+    restoreLayer(current).catch(restoreError => console.log("Moya visibility restore:", errorText(restoreError))),
+    cleanFiles(current),
+  ]);
 }
 async function receive(message) {
   const current = session;
@@ -214,10 +225,15 @@ async function receive(message) {
   try {
     const layers = placementPlan(message, current);
     current.resultPaths = layers.map(layer => layer.path);
-    const project = encodeProject(await (await fileAt(message.projectPath)).read({ format: storage.formats.binary }));
-    decodeProject(project);
     const target = app.documents.find(doc => doc.id === current.document.id);
     if (!target) throw new Error("The original Photoshop document was closed.");
+    const [projectBuffer, layerFiles] = await Promise.all([
+      fileAt(message.projectPath).then(entry => entry.read({ format: storage.formats.binary })),
+      Promise.all(layers.map(spec => fileAt(spec.path))),
+    ]);
+    const project = encodeProject(projectBuffer);
+    decodeProject(project);
+    const packet = metadataPacket(project);
     await core.executeAsModal(async context => {
       const history = await context.hostControl.suspendHistory({ documentID: target.id, name: "Moya" });
       let resultDoc;
@@ -226,8 +242,9 @@ async function receive(message) {
         const old = current.layerId ? findLayer(target.layers, current.layerId) : null;
         if (current.layerId && !old) throw new Error("The Moya group was deleted while editing.");
         let placed = message.returnMode === "layers" ? await target.createLayerGroup({ name: "Moya" }) : null;
-        for (const spec of layers) {
-          resultDoc = await app.open(await fileAt(spec.path));
+        for (let i = 0; i < layers.length; i++) {
+          const spec = layers[i];
+          resultDoc = await app.open(layerFiles[i]);
           await context.hostControl.registerAutoCloseDocument(resultDoc.id);
           if (resultDoc.width !== target.width || resultDoc.height !== target.height || resultDoc.bitsPerChannel !== target.bitsPerChannel) throw new Error("Moya returned different image dimensions or depth.");
           const pixel = await resultDoc.layers[0].duplicate(target);
@@ -249,7 +266,7 @@ async function receive(message) {
         }
         placed.name = "Moya";
         if (message.returnMode === "composite") placed.blendMode = constants.BlendMode.NORMAL;
-        await batch([{ _obj: "set", _target: [{ _ref: "property", _property: "XMPMetadataAsUTF8" }, { _ref: "layer", _id: placed.id }, { _ref: "document", _id: target.id }], to: { _obj: "layer", XMPMetadataAsUTF8: metadataPacket(project) } }]);
+        await batch([{ _obj: "set", _target: [{ _ref: "property", _property: "XMPMetadataAsUTF8" }, { _ref: "layer", _id: placed.id }, { _ref: "document", _id: target.id }], to: { _obj: "layer", XMPMetadataAsUTF8: packet } }]);
         if (old) await deleteMoyaTarget(old.id, target.id);
         await context.hostControl.resumeHistory(history);
       } catch (error) {
@@ -263,9 +280,7 @@ async function receive(message) {
     send({ type: "placed", id: current.id });
     status("Placed in Photoshop", "ok");
   } catch (error) {
-    try { await restoreLayer(current); }
-    catch (restoreError) { console.log("Moya visibility restore:", errorText(restoreError)); }
-    await cleanFiles(current);
+    await cleanupFailed(current);
     status(errorText(error), "error");
     send({ type: "error", id: current.id, message: errorText(error) });
   }
@@ -336,10 +351,11 @@ async function edit(reedit = false) {
     const doc = app.activeDocument;
     const depth = { [constants.BitsPerChannelType.EIGHT]: 8, [constants.BitsPerChannelType.SIXTEEN]: 16, [constants.BitsPerChannelType.THIRTYTWO]: 32 }[doc.bitsPerChannel];
     if (!depth) throw new Error("Moya requires an 8-, 16-, or 32-bit document.");
-    await connect();
-    if (session) await cancel(session);
+    const [, temp] = await Promise.all([
+      connect().then(() => session ? cancel(session) : undefined),
+      fs.getTemporaryFolder(),
+    ]);
     const id = "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, c => { const n = Math.floor(Math.random() * 16); return (c === "x" ? n : (n & 3) | 8).toString(16); });
-    const temp = await fs.getTemporaryFolder();
     const source = await temp.createFile(`${id}.tif`, { overwrite: false });
     current = { id, source: source.nativePath, projectPath: null, document: { id: doc.id, name: doc.name, depth, width: doc.width, height: doc.height }, returnMode: document.getElementById("composite").checked ? "composite" : "layers" };
     status("Exporting Photoshop composite…", "busy");
@@ -347,21 +363,27 @@ async function edit(reedit = false) {
       let duplicate;
       try {
         await selectDocument(doc.id);
+        let writeProject;
         if (reedit) {
           const selected = doc.activeLayers[0];
           if (!selected || doc.activeLayers.length !== 1) throw new Error("Select one Moya group or one of its layers to re-edit.");
           const { layer, stored } = await reeditTarget(doc, selected);
+          const projectBytes = decodeProject(stored.project);
           current.layerId = layer.id;
           current.wasVisible = layer.visible;
-          const projectFile = await temp.createFile(`${id}.input.moya`, { overwrite: false });
-          current.projectPath = projectFile.nativePath;
-          await projectFile.write(decodeProject(stored.project), { format: storage.formats.binary });
           layer.visible = false;
+          writeProject = temp.createFile(`${id}.input.moya`, { overwrite: false }).then(async projectFile => {
+            current.projectPath = projectFile.nativePath;
+            await projectFile.write(projectBytes, { format: storage.formats.binary });
+          });
         }
-        duplicate = await doc.duplicate(`Moya export ${id}`, true);
-        await context.hostControl.registerAutoCloseDocument(duplicate.id);
-        if (duplicate.mode !== constants.DocumentMode.RGB) await duplicate.changeMode(constants.ChangeMode.RGB);
-        await batch([{ _obj: "save", as: { _obj: "TIFF", byteOrder: { _enum: "platform", _value: "IBMPC" }, saveTransparency: true }, in: { _path: fs.createSessionToken(source), _kind: "local" }, copy: true, layers: false, alphaChannels: false, spotColor: false, embedProfiles: true, lowerCase: true }]);
+        const exportTiff = (async () => {
+          duplicate = await doc.duplicate(`Moya export ${id}`, true);
+          await context.hostControl.registerAutoCloseDocument(duplicate.id);
+          if (duplicate.mode !== constants.DocumentMode.RGB) await duplicate.changeMode(constants.ChangeMode.RGB);
+          await batch([{ _obj: "save", as: { _obj: "TIFF", byteOrder: { _enum: "platform", _value: "IBMPC" }, saveTransparency: true }, in: { _path: fs.createSessionToken(source), _kind: "local" }, copy: true, layers: false, alphaChannels: false, spotColor: false, embedProfiles: true, lowerCase: true }]);
+        })();
+        await Promise.all([exportTiff, writeProject]);
       } finally {
         if (duplicate) await duplicate.closeWithoutSaving();
         await selectDocument(doc.id);
@@ -372,11 +394,7 @@ async function edit(reedit = false) {
     send({ type: "edit", id: current.id, source: current.source, projectPath: current.projectPath, document: current.document, returnMode: current.returnMode });
     status("Waiting for Moya…", "active");
   } catch (error) {
-    if (current) {
-      try { await restoreLayer(current); }
-      catch (restoreError) { console.log("Moya visibility restore:", errorText(restoreError)); }
-      await cleanFiles(current);
-    }
+    if (current) await cleanupFailed(current);
     status(errorText(error), "error");
   } finally { busy = false; }
 }

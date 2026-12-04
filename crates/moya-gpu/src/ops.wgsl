@@ -112,16 +112,23 @@ case 8u:{
   let limit=select(i32(source.x),i32(source.y),vertical)-1;
   let phase=floor((f32(major)+.5)*arg(0)*128.)/128.;let f=fract(phase);
   if(arg(5)>0.){
-   for(var j=-1;j<=2;j++){
-    var box=vec4(0.);
-    for(var k=0u;k<n;k++){
-     let q=clamp(major+i32(k)-i32(arg(2))/2,0,limit);
-     let other=ceil((f32(q)+.5)*arg(0)*128.)/128.;
-     let base=minor+i32(floor(phase)-floor(other));
-     let at=select(vec2(q,base+j+2),vec2(base+j+2,q),vertical);box+=load(a,at);
+   var box0=vec4(0.);var box1=vec4(0.);var box2=vec4(0.);var box3=vec4(0.);
+   for(var k=0u;k<n;k++){
+    let q=clamp(major+i32(k)-i32(arg(2))/2,0,limit);
+    let other=ceil((f32(q)+.5)*arg(0)*128.)/128.;
+    let base=minor+i32(floor(phase)-floor(other));
+    if(vertical){
+     box0+=load(a,vec2(base+1,q));box1+=load(a,vec2(base+2,q));
+     box2+=load(a,vec2(base+3,q));box3+=load(a,vec2(base+4,q));
+    }else{
+     box0+=load(a,vec2(q,base+1));box1+=load(a,vec2(q,base+2));
+     box2+=load(a,vec2(q,base+3));box3+=load(a,vec2(q,base+4));
     }
-    sum+=floor(box/f32(n)*arg(6)+.5)/arg(6)*motion_cubic(f32(j)-f);
    }
+   sum+=floor(box0/f32(n)*arg(6)+.5)/arg(6)*motion_cubic(-1.-f);
+   sum+=floor(box1/f32(n)*arg(6)+.5)/arg(6)*motion_cubic(-f);
+   sum+=floor(box2/f32(n)*arg(6)+.5)/arg(6)*motion_cubic(1.-f);
+   sum+=floor(box3/f32(n)*arg(6)+.5)/arg(6)*motion_cubic(2.-f);
   }else{
   for(var k=0u;k<n;k++){
    let q=clamp(major+i32(k)-i32(arg(2)) / 2,0,limit);
@@ -138,7 +145,22 @@ case 8u:{
 case 9u:{// PS 27.11 support is symmetric, +/- amount/400 of radial distance.
  // PS repeats differ; use the uniform sampling expectation, not invented random seeds.
  // CALIBRATE: sparse spatial sample phases remain unmatched; Float impulse max .233837.
- let center=vec2(arg(0),arg(1));let n=u32(arg(3));var sum=vec4(0.);for(var k=0u;k<n;k++){let t=((f32(k)+.5)/f32(n)-.5)*.5;sum+=linear(a,center+(fp-center)*(1.+arg(2)*t));}out=sum/f32(n);}
+ let center=vec2(arg(0),arg(1));let n=u32(arg(3));var sum=vec4(0.);
+ var cached_v=vec2<i32>(-0x7fffffff,-0x7fffffff);
+ var c00=vec4(0.);var c10=vec4(0.);var c01=vec4(0.);var c11=vec4(0.);
+ for(var k=0u;k<n;k++){
+  let t=((f32(k)+.5)/f32(n)-.5)*.5;
+  let pos=center+(fp-center)*(1.+arg(2)*t);
+  let v=vec2<i32>(floor(pos));
+  if(any(v!=cached_v)){
+   cached_v=v;
+   c00=load(a,v);c10=load(a,v+vec2(1,0));
+   c01=load(a,v+vec2(0,1));c11=load(a,v+vec2(1,1));
+  }
+  let f=fract(pos);
+  sum+=mix(mix(c00,c10,f.x),mix(c01,c11,f.x),f.y);
+ }
+ out=sum/f32(n);}
 case 10u:{
  if(arg(1)>8.){
   // PS 27.11 large: deterministic five-plane-wave fit, period 99 pixels.

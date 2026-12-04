@@ -68,7 +68,7 @@ else
     printf 'Installed app: %s/Moya.app\n' "$destination"
 fi
 
-if pgrep -f '/Adobe Photoshop[^/]*\.app/Contents/MacOS/Adobe Photoshop' >/dev/null; then
+if ps -axo comm= | grep -Eq '/Adobe Photoshop[^/]*\.app/Contents/MacOS/Adobe Photoshop[^/]*$'; then
     echo 'Photoshop is running: the plugin installation was skipped.'
     echo 'Quit Photoshop and rerun Install Moya.command to install the plugin.'
     echo 'The app installation is independent of the plugin installation.'

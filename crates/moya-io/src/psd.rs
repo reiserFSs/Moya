@@ -75,6 +75,11 @@ pub(super) fn load(path: &Path, limits: LoadLimits) -> Result<Picture> {
         .with_context(|| format!("decoding PSD {}", path.display()))
 }
 
+pub(super) fn load_bytes(file_name: &str, bytes: &[u8], limits: LoadLimits) -> Result<Picture> {
+    decode_reader(std::io::Cursor::new(bytes), limits)
+        .with_context(|| format!("decoding embedded PSD {file_name}"))
+}
+
 #[cfg(test)]
 fn decode(bytes: &[u8]) -> Result<Picture> {
     decode_reader(Cursor::new(bytes), LoadLimits { max_pixels: 268_435_456, max_bytes: 4 * 1024 * 1024 * 1024 })

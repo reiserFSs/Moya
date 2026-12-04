@@ -17,11 +17,39 @@ const DUTY: f32 = 0.5;
 
 type Finished = Option<RefinedGlow>;
 
+enum State {
+    Idle {
+        jobs: mpsc::Sender<(RefineJob, Arc<AtomicBool>)>,
+        done: mpsc::Receiver<Finished>,
+    },
+    InFlight {
+        jobs: mpsc::Sender<(RefineJob, Arc<AtomicBool>)>,
+        done: mpsc::Receiver<Finished>,
+        ticket: RefineTicket,
+        cancel: Arc<AtomicBool>,
+    },
+    Stopped,
+}
+
+/// Capability token proving the refiner is `Idle` so starting a second job in flight is
+/// unrepresentable at compile time (replacing the former runtime `debug_assert!`).
+pub(super) struct IdleRefiner<'a>(&'a mut State);
+
+impl IdleRefiner<'_> {
+    pub(super) fn start(self, job: RefineJob) {
+        let State::Idle { jobs, done } = std::mem::replace(self.0, State::Stopped) else {
+            unreachable!()
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ticket = job.ticket().clone();
+        if jobs.send((job, cancel.clone())).is_ok() {
+            *self.0 = State::InFlight { jobs, done, ticket, cancel };
+        }
+    }
+}
+
 pub(super) struct Refiner {
-    jobs: mpsc::Sender<(RefineJob, Arc<AtomicBool>)>,
-    done: mpsc::Receiver<Finished>,
-    flight: Option<(RefineTicket, Arc<AtomicBool>)>,
-    stopped: bool,
+    state: State,
 }
 
 impl Refiner {
@@ -39,35 +67,58 @@ impl Refiner {
                 ctx.request_repaint();
             }
         }).expect("spawn refine worker");
-        Self { jobs, done, flight: None, stopped: false }
+        Self { state: State::Idle { jobs, done } }
     }
 
     /// A job was started and its result (or cancellation) has not been collected yet.
-    pub(super) fn busy(&self) -> bool { self.flight.is_some() }
+    pub(super) fn busy(&self) -> bool {
+        matches!(self.state, State::InFlight { .. })
+    }
 
-    pub(super) fn stopped(&self) -> bool { self.stopped }
+    #[cfg(test)]
+    pub(super) fn stopped(&self) -> bool {
+        matches!(self.state, State::Stopped)
+    }
 
-    pub(super) fn ticket(&self) -> Option<&RefineTicket> { self.flight.as_ref().map(|(ticket, _)| ticket) }
+    pub(super) fn ticket(&self) -> Option<&RefineTicket> {
+        match &self.state {
+            State::InFlight { ticket, .. } => Some(ticket),
+            State::Idle { .. } | State::Stopped => None,
+        }
+    }
 
-    pub(super) fn start(&mut self, job: RefineJob) {
-        debug_assert!(self.flight.is_none());
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.flight = Some((job.ticket().clone(), cancel.clone()));
-        if self.jobs.send((job, cancel)).is_err() { self.flight = None; self.stopped = true; }
+    /// Returns a capability token only when the worker is alive and no job is in flight.
+    pub(super) fn idle_slot(&mut self) -> Option<IdleRefiner<'_>> {
+        matches!(self.state, State::Idle { .. }).then_some(IdleRefiner(&mut self.state))
     }
 
     /// Ask the worker to abandon the job in flight; its acknowledgement arrives through `poll`.
     pub(super) fn cancel(&self) {
-        if let Some((_, cancel)) = &self.flight { cancel.store(true, Ordering::Relaxed); }
+        if let State::InFlight { cancel, .. } = &self.state {
+            cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Collect a finished job. A cancelled job yields nothing; a stale result is rejected by
     /// `Document::accept_refine`.
     pub(super) fn poll(&mut self) -> Option<RefinedGlow> {
-        match self.done.try_recv() {
-            Ok(result) => { self.flight = None; result }
+        let outcome = match &self.state {
+            State::InFlight { done, .. } => done.try_recv(),
+            State::Idle { .. } | State::Stopped => return None,
+        };
+        match outcome {
+            Ok(result) => {
+                let State::InFlight { jobs, done, .. } = std::mem::replace(&mut self.state, State::Stopped) else {
+                    unreachable!()
+                };
+                self.state = State::Idle { jobs, done };
+                result
+            }
             Err(mpsc::TryRecvError::Empty) => None,
-            Err(mpsc::TryRecvError::Disconnected) => { self.flight = None; self.stopped = true; None }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.state = State::Stopped;
+                None
+            }
         }
     }
 }
@@ -117,8 +168,9 @@ mod tests {
     fn job_result_is_accepted() {
         let (_gpu, mut document, mut refiner, settings) = setup();
         let job = document.refine_job(&inputs(&settings), &VIEW).unwrap();
-        refiner.start(job);
+        refiner.idle_slot().unwrap().start(job);
         assert!(refiner.busy() && refiner.ticket().is_some());
+        assert!(refiner.idle_slot().is_none());
         let glow = collect(&mut refiner).expect("result");
         assert!(!refiner.busy());
         assert!(document.accept_refine(glow, &inputs(&settings), &VIEW));
@@ -127,12 +179,12 @@ mod tests {
     #[test]
     fn cancelled_job_yields_nothing_and_worker_stays_usable() {
         let (_gpu, mut document, mut refiner, settings) = setup();
-        refiner.start(document.refine_job(&inputs(&settings), &VIEW).unwrap());
+        refiner.idle_slot().unwrap().start(document.refine_job(&inputs(&settings), &VIEW).unwrap());
         refiner.cancel();
         // The worker may have finished before seeing the flag; either way it must acknowledge.
         let _ = collect(&mut refiner);
         assert!(!refiner.busy() && !refiner.stopped());
-        refiner.start(document.refine_job(&inputs(&settings), &VIEW).unwrap());
+        refiner.idle_slot().unwrap().start(document.refine_job(&inputs(&settings), &VIEW).unwrap());
         let glow = collect(&mut refiner).expect("fresh job completes");
         assert!(document.accept_refine(glow, &inputs(&settings), &VIEW));
     }
@@ -140,7 +192,7 @@ mod tests {
     #[test]
     fn stale_result_is_discarded() {
         let (_gpu, mut document, mut refiner, mut settings) = setup();
-        refiner.start(document.refine_job(&inputs(&settings), &VIEW).unwrap());
+        refiner.idle_slot().unwrap().start(document.refine_job(&inputs(&settings), &VIEW).unwrap());
         settings[0].params.threshold += 0.2;
         assert!(!document.refine_current(refiner.ticket().unwrap(), &inputs(&settings), &VIEW));
         let glow = collect(&mut refiner).expect("worker still finishes");

@@ -21,7 +21,7 @@ struct Thumb {
 
 #[derive(Default)]
 pub struct Thumbs {
-    document: u64,
+    document: Option<u64>,
     entries: HashMap<u64, Thumb>,
 }
 
@@ -29,7 +29,7 @@ impl Thumbs {
     /// Refreshes thumbnails for `layers` from the document's cached glows and frees the rest.
     /// Layers without a cached glow keep their previous thumbnail until one is available.
     pub fn sync(&mut self, gpu: &Gpu, state: &egui_wgpu::RenderState, document: Option<&Document>, layers: &[u64]) {
-        let current = document.map_or(0, Document::id);
+        let current = document.map(Document::id);
         if current != self.document {
             self.document = current;
             self.entries.retain(|_, thumb| { state.renderer.write().free_texture(&thumb.id); false });

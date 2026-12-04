@@ -78,10 +78,90 @@ pub struct GpuMemoryStats {
     /// High-water live texture + explicit buffer bytes; excludes opaque driver/upload staging.
     pub peak_live_bytes: u64,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum MaskFormat {
+    R16Unorm,
+    R32Float,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ImageFormat {
+    Rgba32Float,
+    Mask(MaskFormat),
+}
+
+impl ImageFormat {
+    pub(crate) const fn bytes_per_pixel(self) -> u64 {
+        match self {
+            Self::Rgba32Float => 16,
+            Self::Mask(MaskFormat::R16Unorm) => 2,
+            Self::Mask(MaskFormat::R32Float) => 4,
+        }
+    }
+
+    pub(crate) const fn wgpu(self) -> wgpu::TextureFormat {
+        match self {
+            Self::Rgba32Float => wgpu::TextureFormat::Rgba32Float,
+            Self::Mask(MaskFormat::R16Unorm) => wgpu::TextureFormat::R16Unorm,
+            Self::Mask(MaskFormat::R32Float) => wgpu::TextureFormat::R32Float,
+        }
+    }
+}
+
+/// Lane pools recycle only on the thread that allocates from them (see `Gpu::lane`).
+enum PoolAffinity {
+    Shared,
+    ThreadBound(Option<ThreadId>),
+}
+
+impl PoolAffinity {
+    fn bind_current_thread(&mut self) {
+        if let Self::ThreadBound(owner) = self {
+            owner.get_or_insert_with(|| std::thread::current().id());
+        }
+    }
+
+    fn accepts_current_thread(&self) -> bool {
+        match self {
+            Self::Shared => true,
+            Self::ThreadBound(owner) => *owner == Some(std::thread::current().id()),
+        }
+    }
+}
+
+enum UncapturedError {
+    OutOfMemory(String),
+    Other(String),
+}
+
+impl UncapturedError {
+    fn record(slot: &mut Option<Self>, error: &wgpu::Error) {
+        let message = describe(error).to_string();
+        match error {
+            wgpu::Error::OutOfMemory { .. } => {
+                if !matches!(slot, Some(Self::OutOfMemory(_))) {
+                    *slot = Some(Self::OutOfMemory(message));
+                }
+            }
+            _ => {
+                if slot.is_none() {
+                    *slot = Some(Self::Other(message));
+                }
+            }
+        }
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            Self::OutOfMemory(message) | Self::Other(message) => message,
+        }
+    }
+}
+
 /// Idle RGBA32F textures retain at most 64 times the largest requested texture,
 /// with a 512 MiB floor and 2 GiB ceiling; live images are never evicted.
 struct TexturePool {
-    by_size: HashMap<(u32, u32, wgpu::TextureFormat), VecDeque<(u64, wgpu::Texture)>>,
+    by_size: HashMap<(u32, u32, ImageFormat), VecDeque<(u64, wgpu::Texture)>>,
     bytes: u64,
     budget: u64,
     clock: u64,
@@ -89,12 +169,10 @@ struct TexturePool {
     live_count: u64,
     buffer_bytes: u64,
     peak_live_bytes: u64,
-    /// Lane pools recycle only on the thread that allocates from them (see `Gpu::lane`).
-    thread_bound: bool,
-    owner: Option<ThreadId>,
+    affinity: PoolAffinity,
 }
 impl TexturePool {
-    fn new(budget: u64) -> Self {
+    fn new(budget: u64, affinity: PoolAffinity) -> Self {
         Self {
             by_size: HashMap::new(),
             bytes: 0,
@@ -104,16 +182,15 @@ impl TexturePool {
             live_count: 0,
             buffer_bytes: 0,
             peak_live_bytes: 0,
-            thread_bound: false,
-            owner: None,
+            affinity,
         }
     }
     fn grow_budget(&mut self, w: u32, h: u32) {
         let working_set = u64::from(w) * u64::from(h) * 16 * 64;
         self.budget = self.budget.max(working_set.clamp(512 * 1024 * 1024, 2 * 1024 * 1024 * 1024));
     }
-    fn insert(&mut self, texture: wgpu::Texture) {
-        let size = (texture.width(), texture.height(), texture.format());
+    fn insert(&mut self, format: ImageFormat, texture: wgpu::Texture) {
+        let size = (texture.width(), texture.height(), format);
         let bytes = texture_bytes(size);
         if bytes > self.budget {
             return;
@@ -126,7 +203,7 @@ impl TexturePool {
             .push_back((self.clock, texture));
         self.bytes += bytes;
     }
-    fn take(&mut self, size: (u32, u32, wgpu::TextureFormat)) -> Option<wgpu::Texture> {
+    fn take(&mut self, size: (u32, u32, ImageFormat)) -> Option<wgpu::Texture> {
         let textures = self.by_size.get_mut(&size)?;
         let (_, texture) = textures.pop_back()?;
         self.bytes -= texture_bytes(size);
@@ -148,8 +225,8 @@ impl TexturePool {
     }
 }
 /// Logical bytes of one texture: Rgba32Float is 16 B/px, single-channel mask formats 2 or 4.
-fn texture_bytes((w, h, format): (u32, u32, wgpu::TextureFormat)) -> u64 {
-    u64::from(w) * u64::from(h) * u64::from(format.block_copy_size(None).expect("color format"))
+fn texture_bytes((w, h, format): (u32, u32, ImageFormat)) -> u64 {
+    u64::from(w) * u64::from(h) * format.bytes_per_pixel()
 }
 type Pool = Mutex<TexturePool>;
 #[derive(Clone)]
@@ -192,6 +269,7 @@ struct Pending {
 }
 pub struct Image {
     texture: wgpu::Texture,
+    format: ImageFormat,
     pool: Weak<Pool>,
     producer: Option<Producer>,
     lease: Arc<ImageLease>,
@@ -206,28 +284,32 @@ impl Image {
     pub fn texture(&self) -> &wgpu::Texture {
         &self.texture
     }
+    pub(crate) fn format(&self) -> ImageFormat {
+        self.format
+    }
     /// Stable identity shared by aliases of the same live texture.
     pub fn storage_id(&self) -> usize { Arc::as_ptr(&self.lease) as usize }
 }
 struct ImageLease {
     texture: wgpu::Texture,
+    format: ImageFormat,
     pool: Weak<Pool>,
 }
 impl Drop for ImageLease {
     fn drop(&mut self) {
         if let Some(pool) = self.pool.upgrade() {
             let mut pool = pool.lock();
-            pool.live_bytes -= texture_bytes((self.texture.width(), self.texture.height(), self.texture.format()));
+            pool.live_bytes -= texture_bytes((self.texture.width(), self.texture.height(), self.format));
             pool.live_count -= 1;
-            if !pool.thread_bound || pool.owner == Some(std::thread::current().id()) {
-                pool.insert(self.texture.clone());
+            if pool.affinity.accepts_current_thread() {
+                pool.insert(self.format, self.texture.clone());
             }
         }
     }
 }
 impl Clone for Image {
     fn clone(&self) -> Self {
-        Self { texture: self.texture.clone(), pool: self.pool.clone(), producer: None, lease: self.lease.clone() }
+        Self { texture: self.texture.clone(), format: self.format, pool: self.pool.clone(), producer: None, lease: self.lease.clone() }
     }
 }
 /// Reuses byte-identical Gaussian reductions of one immutable source.
@@ -316,12 +398,13 @@ pub struct Gpu {
     layout: wgpu::BindGroupLayout,
     display_layout: wgpu::BindGroupLayout,
     dummy: wgpu::Texture,
+    dummy_storage: wgpu::Buffer,
     /// Resident mask storage: R16Unorm (2 B/px) when the device reads every u16 code back as
     /// exactly `code / 65535.0` (checked at creation), else R32Float (4 B/px).
-    mask_format: wgpu::TextureFormat,
+    mask_format: MaskFormat,
     /// First GPU error raised outside `capture_errors` since the last `take_uncaptured_error`
     /// (out of memory wins over its follow-on validation errors). Shared by lanes.
-    uncaptured: Arc<Mutex<Option<(bool, String)>>>,
+    uncaptured: Arc<Mutex<Option<UncapturedError>>>,
 }
 fn depth(d: Depth) -> f32 {
     match d {
@@ -467,20 +550,22 @@ impl Gpu {
             });
         let display = make_pipeline(&device, &display_pipeline_layout, &display_module, &[]);
         let dummy = Self::texture_new(&device, 1, 1);
+        let dummy_storage = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Moya dummy storage"),
+            contents: bytemuck::cast_slice(&[[0f32; 4]]),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
         // wgpu's default handler panics, which closes the app on e.g. running out of video memory.
-        let uncaptured: Arc<Mutex<Option<(bool, String)>>> = Arc::default();
+        let uncaptured: Arc<Mutex<Option<UncapturedError>>> = Arc::default();
         let sink = uncaptured.clone();
         device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
-            let memory = matches!(error, wgpu::Error::OutOfMemory { .. });
-            let message = describe(&error).to_string();
             eprintln!("Moya GPU error: {error}");
-            let mut slot = sink.lock();
-            if slot.as_ref().is_none_or(|(had_memory, _)| memory && !had_memory) { *slot = Some((memory, message)); }
+            UncapturedError::record(&mut sink.lock(), &error);
         }));
         let mut gpu = Self {
             device,
             queue,
-            pool: Arc::new(Mutex::new(TexturePool::new(512 * 1024 * 1024))),
+            pool: Arc::new(Mutex::new(TexturePool::new(512 * 1024 * 1024, PoolAffinity::Shared))),
             pending: Mutex::new(Pending::default()),
             chunker: Mutex::new(None),
             pipelines,
@@ -490,12 +575,13 @@ impl Gpu {
             layout,
             display_layout,
             dummy,
-            mask_format: wgpu::TextureFormat::R32Float,
+            dummy_storage,
+            mask_format: MaskFormat::R32Float,
             uncaptured,
         };
         if gpu.device.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM) {
-            gpu.mask_format = wgpu::TextureFormat::R16Unorm;
-            if !gpu.mask_format_is_exact() { gpu.mask_format = wgpu::TextureFormat::R32Float; }
+            gpu.mask_format = MaskFormat::R16Unorm;
+            if !gpu.mask_format_is_exact() { gpu.mask_format = MaskFormat::R32Float; }
             gpu.trim_idle(0);
             gpu.reset_peak();
         }
@@ -509,8 +595,7 @@ impl Gpu {
     /// that allocates from it, so a texture dropped by another lane's thread (whose unsubmitted
     /// commands may still read it) is freed rather than handed to this lane for overwriting.
     pub fn lane(&self) -> Gpu {
-        let mut pool = TexturePool::new(512 * 1024 * 1024);
-        pool.thread_bound = true;
+        let pool = TexturePool::new(512 * 1024 * 1024, PoolAffinity::ThreadBound(None));
         Gpu {
             device: self.device.clone(),
             queue: self.queue.clone(),
@@ -524,6 +609,7 @@ impl Gpu {
             layout: self.layout.clone(),
             display_layout: self.display_layout.clone(),
             dummy: self.dummy.clone(),
+            dummy_storage: self.dummy_storage.clone(),
             mask_format: self.mask_format,
             uncaptured: self.uncaptured.clone(),
         }
@@ -598,9 +684,22 @@ impl Gpu {
             .map(|filter| self.device.push_error_scope(filter));
         let value = work();
         self.flush();
-        // Pop innermost first.
+        // Pop innermost first, then poll all three scope futures concurrently.
         let [memory, validation, internal] = scopes;
-        let [internal, validation, memory] = [internal.pop(), validation.pop(), memory.pop()].map(pollster::block_on);
+        let (internal, validation, memory) = (internal.pop(), validation.pop(), memory.pop());
+        let (internal, validation, memory) = pollster::block_on(async {
+            let (mut a, mut b, mut c) = (std::pin::pin!(internal), std::pin::pin!(validation), std::pin::pin!(memory));
+            let (mut ra, mut rb, mut rc) = (None, None, None);
+            std::future::poll_fn(|cx| {
+                if ra.is_none() && let std::task::Poll::Ready(v) = a.as_mut().poll(cx) { ra = Some(v); }
+                if rb.is_none() && let std::task::Poll::Ready(v) = b.as_mut().poll(cx) { rb = Some(v); }
+                if rc.is_none() && let std::task::Poll::Ready(v) = c.as_mut().poll(cx) { rc = Some(v); }
+                match (&ra, &rb, &rc) {
+                    (Some(_), Some(_), Some(_)) => std::task::Poll::Ready((ra.take().unwrap(), rb.take().unwrap(), rc.take().unwrap())),
+                    _ => std::task::Poll::Pending,
+                }
+            }).await
+        });
         // A failed allocation makes every later use of that texture "invalid": report the cause.
         let Some(error) = memory.or(validation).or(internal) else { return Ok(value) };
         drop(value);
@@ -611,7 +710,7 @@ impl Gpu {
     /// Takes the GPU error recorded outside `capture_errors` (see `uncaptured`), if any. Images
     /// created since may be invalid: callers should drop their caches and re-render.
     pub fn take_uncaptured_error(&self) -> Option<String> {
-        let taken = self.uncaptured.lock().take().map(|(_, message)| message);
+        let taken = self.uncaptured.lock().take().map(UncapturedError::into_message);
         if taken.is_some() { self.trim_idle(0); }
         taken
     }
@@ -621,14 +720,15 @@ impl Gpu {
         pending.epoch += 1;
         let buffers = std::mem::take(&mut pending.buffers);
         let textures = std::mem::take(&mut pending.transient_textures);
-        let pool = Arc::downgrade(&self.pool);
-        self.queue.on_submitted_work_done(move || {
-            if let Some(pool) = pool.upgrade() {
-                pool.lock().buffer_bytes -= textures.iter().map(|(_, bytes)| bytes).sum::<u64>();
-            }
-            drop(textures);
-        });
-        self.queue.on_submitted_work_done(move || drop(buffers));
+        if !textures.is_empty() || !buffers.is_empty() {
+            let pool = Arc::downgrade(&self.pool);
+            self.queue.on_submitted_work_done(move || {
+                if !textures.is_empty() && let Some(pool) = pool.upgrade() {
+                    pool.lock().buffer_bytes -= textures.iter().map(|(_, bytes)| bytes).sum::<u64>();
+                }
+                drop((textures, buffers));
+            });
+        }
         Some(index)
     }
     fn complete_profile(&self, pending: &mut Pending) {
@@ -644,12 +744,15 @@ impl Gpu {
         }
     }
     fn texture_new(device: &wgpu::Device, w: u32, h: u32) -> wgpu::Texture {
-        Self::texture_in(device, wgpu::TextureFormat::Rgba32Float, w, h)
+        Self::texture_in(device, ImageFormat::Rgba32Float, w, h)
     }
-    fn texture_in(device: &wgpu::Device, format: wgpu::TextureFormat, w: u32, h: u32) -> wgpu::Texture {
+    fn texture_in(device: &wgpu::Device, format: ImageFormat, w: u32, h: u32) -> wgpu::Texture {
         assert!(w > 0 && h > 0, "images must be nonempty");
         // Mask formats are never written by compute (R16Unorm cannot be a storage texture).
-        let storage = if format == wgpu::TextureFormat::Rgba32Float { wgpu::TextureUsages::STORAGE_BINDING } else { wgpu::TextureUsages::empty() };
+        let storage = match format {
+            ImageFormat::Rgba32Float => wgpu::TextureUsages::STORAGE_BINDING,
+            ImageFormat::Mask(_) => wgpu::TextureUsages::empty(),
+        };
         device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Moya float image"),
             size: wgpu::Extent3d {
@@ -660,7 +763,7 @@ impl Gpu {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format,
+            format: format.wgpu(),
             usage: wgpu::TextureUsages::TEXTURE_BINDING
                 | storage
                 | wgpu::TextureUsages::COPY_SRC
@@ -669,16 +772,16 @@ impl Gpu {
         })
     }
     fn image(&self, w: u32, h: u32) -> Image {
-        self.image_in(wgpu::TextureFormat::Rgba32Float, w, h)
+        self.image_in(ImageFormat::Rgba32Float, w, h)
     }
     /// Single-channel `mask_format` image: values are read as `texture_2d<f32>` `.r` (g/b are 0).
     fn mask_image(&self, w: u32, h: u32) -> Image {
-        self.image_in(self.mask_format, w, h)
+        self.image_in(ImageFormat::Mask(self.mask_format), w, h)
     }
-    fn image_in(&self, format: wgpu::TextureFormat, w: u32, h: u32) -> Image {
+    fn image_in(&self, format: ImageFormat, w: u32, h: u32) -> Image {
         let texture = {
             let mut pool = self.pool.lock();
-            if pool.thread_bound { pool.owner.get_or_insert_with(|| std::thread::current().id()); }
+            pool.affinity.bind_current_thread();
             pool.grow_budget(w, h);
             pool.live_bytes += texture_bytes((w, h, format));
             pool.live_count += 1;
@@ -686,8 +789,9 @@ impl Gpu {
             pool.take((w, h, format))
         }.unwrap_or_else(|| Self::texture_in(&self.device, format, w, h));
         Image {
-            lease: Arc::new(ImageLease { texture: texture.clone(), pool: Arc::downgrade(&self.pool) }),
+            lease: Arc::new(ImageLease { texture: texture.clone(), format, pool: Arc::downgrade(&self.pool) }),
             texture,
+            format,
             pool: Arc::downgrade(&self.pool),
             producer: None,
         }
@@ -1012,19 +1116,19 @@ impl Gpu {
             });
         let mut params = [0f32; 32];
         params[4..4 + args.len()].copy_from_slice(args);
-        let storage = self.track_buffer(self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let storage = (!stops.is_empty()).then(|| {
+            self.track_buffer(self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
-                contents: bytemuck::cast_slice(if stops.is_empty() { &[[0.; 4]] } else { stops }),
+                contents: bytemuck::cast_slice(stops),
                 usage: wgpu::BufferUsages::STORAGE,
-            }));
-        let views: Vec<_> = (0..3)
-            .map(|i| {
-                inputs
-                    .get(i)
-                    .map_or(&self.dummy, |x| &x.texture)
-                    .create_view(&Default::default())
-            })
-            .collect();
+            }))
+        });
+        let views: [wgpu::TextureView; 3] = std::array::from_fn(|i| {
+            inputs
+                .get(i)
+                .map_or(&self.dummy, |x| &x.texture)
+                .create_view(&Default::default())
+        });
         let dst = out.texture.create_view(&Default::default());
         let source_px = inputs.first().map_or(0, |i| u64::from(i.width()) * u64::from(i.height()));
         let units = Self::op_units(op, args, source_px, u64::from(w) * u64::from(h));
@@ -1038,34 +1142,29 @@ impl Gpu {
                     contents: bytemuck::cast_slice(&params),
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 }));
-            let mut entries: Vec<_> = views
-                .iter()
-                .enumerate()
-                .map(|(i, v)| wgpu::BindGroupEntry {
-                    binding: i as u32,
-                    resource: wgpu::BindingResource::TextureView(v),
-                })
-                .collect();
-            entries.extend([
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&dst),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: storage.as_entire_binding(),
-                },
-            ]);
+            let storage_binding = match &storage {
+                Some(buf) => buf.as_entire_binding(),
+                None => self.dummy_storage.as_entire_binding(),
+            };
+            let entries = [
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&views[0]) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&views[1]) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&views[2]) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&dst) },
+                wgpu::BindGroupEntry { binding: 4, resource: uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: storage_binding },
+            ];
             let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
                 layout: &self.layout,
                 entries: &entries,
             });
-            let (generation, epoch) = self.record_buffers(start.take().map(|start| Profile { start, op, w, h }), &[uniform.clone(), storage.clone()], |e| {
+            let (tracked_pair, tracked_single);
+            let tracked: &[TrackedBuffer] = match &storage {
+                Some(buf) => { tracked_pair = [uniform.clone(), buf.clone()]; &tracked_pair }
+                None => { tracked_single = [uniform.clone()]; &tracked_single }
+            };
+            let (generation, epoch) = self.record_buffers(start.take().map(|start| Profile { start, op, w, h }), tracked, |e| {
                 let mut pass = e.begin_compute_pass(&Default::default());
                 pass.set_pipeline(&self.pipelines[op as usize]);
                 pass.set_bind_group(0, &group, &[]);
@@ -1614,7 +1713,7 @@ mod tests {
     #[test]
     fn r32_mask_fallback_matches_rgba_masks() {
         let mut gpu = Gpu::new_blocking().expect("GPU is mandatory for numerical tests");
-        gpu.mask_format = wgpu::TextureFormat::R32Float;
+        gpu.mask_format = super::MaskFormat::R32Float;
         let (w, h) = (37u32, 23u32);
         let codes: Vec<u16> = (0..w * h).map(|i| (i * 2909 + 7) as u16).collect();
         let mask = gpu.upload_mask_u16(w, h, &codes);
@@ -1632,8 +1731,9 @@ mod tests {
 
     #[test]
     fn texture_pool_bounds_idle_bytes_and_reuses_newest() {
+        const F: super::ImageFormat = super::ImageFormat::Rgba32Float;
         let gpu = Gpu::new_blocking().expect("GPU is mandatory for numerical tests");
-        let mut pool = super::TexturePool::new(128);
+        let mut pool = super::TexturePool::new(128, super::PoolAffinity::Shared);
         let check = |pool: &super::TexturePool| {
             assert!(pool.bytes <= pool.budget);
             assert_eq!(
@@ -1651,18 +1751,17 @@ mod tests {
         let other_size = Gpu::texture_new(gpu.device(), 2, 1);
         let newest = Gpu::texture_new(gpu.device(), 1, 1);
         for texture in [&oldest, &other_size, &newest] {
-            pool.insert(texture.clone());
+            pool.insert(F, texture.clone());
             check(&pool);
         }
-        const F: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
         assert_eq!(pool.take((1, 1, F)).unwrap(), newest);
         check(&pool);
-        pool.insert(newest.clone());
+        pool.insert(F, newest.clone());
         check(&pool);
-        pool.insert(Gpu::texture_new(gpu.device(), 4, 1));
+        pool.insert(F, Gpu::texture_new(gpu.device(), 4, 1));
         check(&pool);
         assert_eq!(pool.bytes, 128);
-        pool.insert(Gpu::texture_new(gpu.device(), 3, 1));
+        pool.insert(F, Gpu::texture_new(gpu.device(), 3, 1));
         check(&pool);
         assert_eq!(pool.bytes, 128);
         assert!(pool.take((2, 1, F)).is_none());
@@ -1671,13 +1770,13 @@ mod tests {
         check(&pool);
         assert!(!pool.by_size.contains_key(&(1, 1, F)));
         for _ in 0..32 {
-            pool.insert(newest.clone());
+            pool.insert(F, newest.clone());
             check(&pool);
             assert_eq!(pool.take((1, 1, F)).unwrap(), newest);
             check(&pool);
         }
         let before = pool.bytes;
-        pool.insert(Gpu::texture_new(gpu.device(), 9, 1));
+        pool.insert(F, Gpu::texture_new(gpu.device(), 9, 1));
         check(&pool);
         assert_eq!(pool.bytes, before);
         assert!(!pool.by_size.contains_key(&(9, 1, F)));

@@ -67,6 +67,9 @@ impl RefineJob {
             let mut below = preparer.working.take().unwrap().source.clone();
             let depth = blend_depth(&self.view);
             for (settings, glow) in &self.priors {
+                let resized = ((glow.width(), glow.height()) != (below.width(), below.height()))
+                    .then(|| g.resize_bicubic(glow, below.width(), below.height()));
+                let glow = resized.as_ref().unwrap_or(glow);
                 let linear = (depth == Depth::Float).then(|| g.convert_depth(glow, Depth::Eight, Depth::Float));
                 below = g.blend(&below, linear.as_ref().unwrap_or(glow), blend_mode(settings, &self.view), settings.opacity, 1., depth);
             }

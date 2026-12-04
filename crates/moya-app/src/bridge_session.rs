@@ -1,179 +1,189 @@
-//! App-side Photoshop sessions and owned multi-file results.
+//! App-side Photoshop session state machine and chunked off-thread HQ rendering.
 use crate::{App, bridge, layers, workers};
 use eframe::egui;
 use moya_core::{LayerBlend, RenderMode};
 use moya_gpu::{Depth, Gpu, Image};
 use moya_io::SampleDepth;
-use moya_pipeline::{LayerInputs, RenderRequest, ViewFlags};
-use std::path::PathBuf;
+use moya_pipeline::{DetachedHq, LayerInputs, RenderRequest, ViewFlags};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
+
+/// Explicit Photoshop bridge session state machine; HQ rendering runs asynchronously on a
+/// chunked `Gpu` lane (`Rendering`) before streaming writers seal (`Writing` -> `AwaitingHost`).
+#[derive(Default)]
+pub(crate) enum BridgeSession {
+    #[default]
+    Idle,
+    Opening(bridge::Edit),
+    Ready(bridge::Edit),
+    Rendering {
+        edit: bridge::Edit,
+        job: workers::InFlightBridgeSend,
+    },
+    Writing {
+        edit: bridge::Edit,
+        batch: workers::PendingBatch,
+        result: bridge::ResultMessage,
+    },
+    AwaitingHost {
+        edit: bridge::Edit,
+        batch: workers::PublishedBatch,
+    },
+}
+
+impl BridgeSession {
+    pub(crate) fn edit(&self) -> Option<&bridge::Edit> {
+        match self {
+            Self::Idle => None,
+            Self::Opening(edit)
+            | Self::Ready(edit)
+            | Self::Rendering { edit, .. }
+            | Self::Writing { edit, .. }
+            | Self::AwaitingHost { edit, .. } => Some(edit),
+        }
+    }
+
+    pub(crate) fn can_send(&self) -> bool {
+        matches!(self, Self::Ready(_))
+    }
+
+    pub(crate) fn is_sending(&self) -> bool {
+        matches!(self, Self::Rendering { .. } | Self::Writing { .. } | Self::AwaitingHost { .. })
+    }
+
+    pub(crate) fn blocks_busy_spinner(&self) -> bool {
+        matches!(self, Self::Rendering { .. } | Self::Writing { .. } | Self::AwaitingHost { .. })
+    }
+}
 
 impl App {
-    pub(super) fn bridge_reply(&self, value: serde_json::Value) {
-        if let Some(bridge) = &self.bridge { bridge.send(value); }
+    pub(super) fn bridge_reply(&self, message: bridge::OutboundMessage) {
+        if let Some(bridge) = self.bridge.running() { bridge.send(message); }
     }
 
     pub(super) fn cancel_session(&mut self) {
-        if let Some(session) = self.session.take() {
-            self.bridge_reply(serde_json::json!({"type":"cancelled","id":session.id}));
+        // Taking replaces with `Idle`, dropping any `InFlightBridgeSend`/`PendingBatch`/`PublishedBatch`
+        // (cancelling the chunked GPU lane and cleaning up any staged/published files).
+        if let Some(edit) = std::mem::take(&mut self.session).edit() {
+            self.bridge_reply(bridge::OutboundMessage::Cancelled { id: edit.id.clone() });
         }
-        self.session_ready = false;
-        self.send_pending = false;
-        self.sending = None;
         self.trim_idle();
         self.loader.invalidate();
         self.loading = None;
     }
 
     pub(super) fn queue_send(&mut self) {
-        if self.session_ready && self.sending.is_none() && !self.send_pending {
-            self.send_pending = true;
-            self.status = "Rendering HQ for Photoshop…".into();
-            self.egui_ctx.request_repaint();
+        if !matches!(self.session, BridgeSession::Ready(_)) {
+            return;
         }
-    }
-
-    pub(super) fn send_to_photoshop(&mut self) {
-        self.send_pending = false;
-        let Some(session) = self.session.clone() else { return; };
         let ctx = self.egui_ctx.clone();
         self.sync_mask(&ctx);
-        let result = self.prepare_bridge_send(&session);
-        self.dirty = true;
-        self.force = true;
-        match result {
-            Ok((batch, message)) => {
-                self.sending = Some((batch, Some(message)));
-                self.status = "Sending to Photoshop…".into();
+        let BridgeSession::Ready(edit) = std::mem::take(&mut self.session) else {
+            unreachable!()
+        };
+        match self.spawn_bridge_send(&edit) {
+            Ok(job) => {
+                self.status = job.status_label();
+                self.session = BridgeSession::Rendering { edit, job };
+                self.egui_ctx.request_repaint();
             }
             Err(error) => {
-                self.trim_idle();
                 self.status = crate::failure("Send", &error);
-                self.bridge_reply(serde_json::json!({"type":"error","id":session.id,"message":self.status}));
+                self.bridge_reply(bridge::OutboundMessage::Error {
+                    id: edit.id.clone(),
+                    message: self.status.clone(),
+                });
+                self.session = BridgeSession::Ready(edit);
             }
         }
     }
 
-    fn prepare_bridge_send(&mut self, session: &bridge::Edit) -> anyhow::Result<(workers::SendBatch, serde_json::Value)> {
-        // Render and convert under GPU error capture: running out of video memory must fail
-        // this send (reported to Photoshop, retryable), not close Moya. Writers stream during the
-        // render; any failure drops the batch, which cancels and removes what was written.
-        let gpu = self.gpu.clone();
-        let rendered = gpu.capture_errors(|| self.render_bridge_send(session));
-        let (mut batch, message, project_path, project) = rendered.inspect_err(|_| self.drop_render_caches())??;
-        batch.finish(project_path, project);
-        Ok((batch, message))
-    }
-
-    fn render_bridge_send(&mut self, session: &bridge::Edit)
-        -> anyhow::Result<(workers::SendBatch, serde_json::Value, PathBuf, moya_project::Project)> {
-        let depth = match session.document.depth {
-            8 => SampleDepth::U8, 16 => SampleDepth::U16, _ => SampleDepth::F32,
-        };
-        let target = match depth { SampleDepth::U8 => Depth::Eight, SampleDepth::U16 => Depth::Sixteen, SampleDepth::F32 => Depth::Float };
+    fn spawn_bridge_send(&mut self, session: &bridge::Edit) -> anyhow::Result<workers::InFlightBridgeSend> {
+        let doc = self.doc.as_ref().ok_or_else(|| anyhow::anyhow!("Open an image first"))?;
+        let icc = doc.meta.icc_profile.clone();
+        let selected_id = self.layers.selected_id();
         let project_path = session.source.with_extension("moya");
-        let project = layers::to_project(&self.layers, self.selected, moya_project::SourceRef::Path(session.source.clone()));
-        let icc = self.picture.as_ref().and_then(|picture| picture.icc_profile.clone());
-        let renderer = self.renderer.as_mut().ok_or_else(|| anyhow::anyhow!("Open an image first"))?;
+        let project = self.layers.to_project(moya_project::SourceRef::Path(session.source.as_path().to_owned()));
         // Photoshop blend layers need premultiplied light over opaque black.
-        let settings: Vec<_> = self.layers.iter().map(|layer| {
+        let settings: Vec<_> = self.layers.as_slice().iter().map(|layer| {
             let mut settings = layer.settings.clone();
             settings.params.unmult = false;
             settings
         }).collect();
-        let request = RenderRequest {
-            mode: RenderMode::Hq,
-            view: ViewFlags { xray: false, solo: false, host_is_float: session.document.depth == 32 },
-            selected: Some(self.selected),
-            solo_layer: None,
-            want_composite: session.return_mode == bridge::ReturnMode::Composite,
-            want_glow_composite: false,
-            want_layer_glows: false,
-            want_xray: false,
+        let raw_inputs = bridge_inputs(&settings, self.layers.as_slice());
+        // Detach working-sized mask snapshots (<0.5 ms) without clearing `doc.renderer`'s Draft/Refined caches.
+        let detached = doc.renderer.detach_hq(&raw_inputs);
+        let total_layers = match session.return_mode {
+            bridge::ReturnMode::Layers => settings.len(),
+            bridge::ReturnMode::Composite => settings.iter().filter(|s| s.visible).count(),
         };
-        let mut batch = workers::SendBatch::new(self.egui_ctx.clone(), self.gpu.clone());
-        let inputs = bridge_inputs(&settings, &self.layers);
-        let stem = session.source.file_stem().unwrap_or_default().to_string_lossy();
-        let layer_path = |index: usize| session.source.with_file_name(format!("{stem}.moya-layer-{}.tif", index + 1));
-        let mut returned = Vec::with_capacity(self.layers.len());
-        let composite = if session.return_mode == bridge::ReturnMode::Composite {
-            let output = renderer.render(&inputs, &request);
-            let path = session.source.with_file_name(format!("{stem}.moya.tif"));
-            let from = if !settings.iter().any(|layer| layer.visible) { target }
-                else if session.document.depth == 32 { Depth::Float } else { Depth::Eight };
-            let image = output.composite.as_ref().ok_or_else(|| anyhow::anyhow!("Missing rendered composite"))?;
-            batch.push(path.clone(), bridge_image(&self.gpu, image, from, target, depth, false, &icc))?;
-            Some(path)
-        } else {
-            // Hidden layers are preserved too, without altering the composite or Below inputs.
-            stream_layer_glows(&self.gpu, renderer, &inputs, &request, target, depth, &icc,
-                |index, image| batch.push(layer_path(index), image))?;
-            for (index, layer) in self.layers.iter().enumerate() {
-                returned.push(bridge::ResultLayer {
-                    path: layer_path(index), name: layer.settings.name.clone(),
-                    blend: match layer.settings.blend {
-                        LayerBlend::Auto if session.document.depth == 32 => bridge::LayerBlend::LinearDodge,
-                        LayerBlend::Auto | LayerBlend::Screen => bridge::LayerBlend::Screen,
-                        LayerBlend::LinearDodge => bridge::LayerBlend::LinearDodge,
-                        LayerBlend::Lighten => bridge::LayerBlend::Lighten,
-                        LayerBlend::Normal => bridge::LayerBlend::Normal,
-                    },
-                    opacity: layer.settings.opacity * 100.0, visible: layer.settings.visible,
-                });
-            }
-            None
-        };
-        let result = bridge::ResultMessage {
-            id: session.id.clone(), depth: session.document.depth, return_mode: session.return_mode,
-            group_name: "Moya".into(), layers: returned, composite, project_path: project_path.clone(),
-        };
-        result.validate()?;
-        let mut message = serde_json::to_value(result)?;
-        message["type"] = serde_json::json!("result");
-        Ok((batch, message, project_path, project))
+        let session_clone = session.clone();
+        let ctx = self.egui_ctx.clone();
+        let gpu = self.gpu.clone();
+        Ok(workers::InFlightBridgeSend::spawn(
+            ctx,
+            gpu,
+            total_layers,
+            move |lane, readback_lane, cancel, done_layers, ui_ctx| {
+                execute_detached_bridge_send(
+                    lane,
+                    readback_lane,
+                    cancel,
+                    done_layers,
+                    ui_ctx,
+                    &session_clone,
+                    detached,
+                    selected_id,
+                    icc,
+                    project_path,
+                    project,
+                )
+            },
+        ))
     }
 
     /// Opens a Photoshop edit; called once the unsaved-changes check has passed.
     pub(crate) fn start_edit(&mut self, edit: bridge::Edit) {
         self.cancel_session();
-        self.session = Some(edit.clone());
-        if let Some(project) = &edit.project_path {
-            if self.open_project_with_source(project, &edit.source) {
-                self.session_ready = true;
-                self.bridge_reply(serde_json::json!({"type":"opened","id":edit.id}));
-                if self.bridge_test_auto_send { self.queue_send(); }
-            } else {
-                self.bridge_reply(serde_json::json!({"type":"error","id":edit.id,"message":self.status}));
-                self.session = None;
-            }
+        let source = edit.source.as_path().to_owned();
+        if let Some(project) = edit.project_path.as_ref().map(|p| p.as_path().to_owned()) {
+            self.session = BridgeSession::Opening(edit);
+            self.request_project_load(&project, Some(&source));
         } else {
-            self.request_load(&edit.source, false);
+            self.session = BridgeSession::Opening(edit);
+            self.request_document_load(&source);
         }
         self.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
 
     pub(super) fn poll_bridge(&mut self) {
-        // Paint the queued busy state before the synchronous GPU render.
-        if self.send_pending { self.send_to_photoshop(); }
         loop {
-            let event = self.bridge.as_ref().and_then(|bridge| bridge.events.try_recv().ok());
+            let event = self.bridge.running().and_then(|bridge| bridge.events.try_recv().ok());
             let Some(event) = event else { break; };
             match event {
                 bridge::Event::Edit(edit) => self.guard_discard(crate::projects::Pending::Edit(edit)),
                 bridge::Event::Placed(id) => {
-                    if self.session.as_ref().is_some_and(|session| session.id == id) {
-                        if let Some((batch, _)) = self.sending.take() { batch.keep_output(); }
-                        // The plugin closes its side after placing, so a second Send in this
-                        // session would be ignored and would collide with this send's result files.
-                        self.session = None;
-                        self.session_ready = false;
-                        self.send_pending = false;
+                    if self.session.edit().is_some_and(|session| session.id == id) {
+                        // The plugin closes its side after placing, so consume the session into `Idle`
+                        // and transfer output file ownership only if a `PublishedBatch` was waiting.
+                        if let BridgeSession::AwaitingHost { batch, .. } = std::mem::take(&mut self.session) {
+                            batch.keep_output();
+                        }
                         self.status = "Placed in Photoshop. To change it, select the Moya group and choose Re-edit in Photoshop.".into();
                         self.trim_idle();
                     }
                 }
                 bridge::Event::Error { id, message } => {
-                    if self.session.as_ref().is_some_and(|session| session.id == id) {
-                        self.sending = None;
+                    if self.session.edit().is_some_and(|session| session.id == id) {
+                        if matches!(self.session, BridgeSession::Rendering { .. } | BridgeSession::Writing { .. } | BridgeSession::AwaitingHost { .. }) {
+                            // Drop the in-flight/published batch (cancelling render & cleaning files) while keeping the session retryable.
+                            let edit = match std::mem::take(&mut self.session) {
+                                BridgeSession::Rendering { edit, .. }
+                                | BridgeSession::Writing { edit, .. }
+                                | BridgeSession::AwaitingHost { edit, .. } => edit,
+                                _ => unreachable!(),
+                            };
+                            self.session = BridgeSession::Ready(edit);
+                        }
                         self.trim_idle();
                         self.status = format!("Photoshop: {message}");
                     }
@@ -184,25 +194,163 @@ impl App {
                 }
             }
         }
-        if let Some(result) = self.sending.as_ref().and_then(|(batch, _)| batch.poll()) {
-            match result {
-                Ok(()) => {
-                    if let Some(message) = self.sending.as_mut().and_then(|(_, message)| message.take()) {
-                        self.bridge_reply(message);
+        if let BridgeSession::Rendering { job, .. } = &self.session {
+            self.status = job.status_label();
+        }
+        if matches!(self.session, BridgeSession::Rendering { .. }) {
+            let polled = match &self.session {
+                BridgeSession::Rendering { job, .. } => job.poll(),
+                _ => unreachable!(),
+            };
+            if let Some(outcome) = polled {
+                let BridgeSession::Rendering { edit, .. } = std::mem::take(&mut self.session) else {
+                    unreachable!()
+                };
+                match outcome {
+                    workers::BridgeSendOutcome::Ready(batch, result) => {
+                        self.status = "Sending to Photoshop…".into();
+                        self.session = BridgeSession::Writing { edit, batch, result };
                     }
-                    self.status = "Waiting for Photoshop…".into();
-                }
-                Err(error) => {
-                    self.sending = None;
-                    self.status = crate::failure("Send", &error);
-                    if let Some(session) = &self.session {
-                        self.bridge_reply(serde_json::json!({"type":"error","id":session.id,"message":self.status}));
+                    workers::BridgeSendOutcome::Cancelled => {}
+                    workers::BridgeSendOutcome::Failed(error) => {
+                        self.trim_idle();
+                        self.status = crate::failure("Send", &error);
+                        self.bridge_reply(bridge::OutboundMessage::Error {
+                            id: edit.id.clone(),
+                            message: self.status.clone(),
+                        });
+                        self.session = BridgeSession::Ready(edit);
                     }
                 }
             }
-            self.trim_idle();
+        }
+        if matches!(self.session, BridgeSession::Writing { .. }) {
+            let BridgeSession::Writing { edit, batch, result } = std::mem::take(&mut self.session) else {
+                unreachable!()
+            };
+            match batch.poll() {
+                workers::BatchPoll::Pending(batch) => {
+                    self.session = BridgeSession::Writing { edit, batch, result };
+                }
+                workers::BatchPoll::Ready(published) => {
+                    self.bridge_reply(bridge::OutboundMessage::Result(result));
+                    self.session = BridgeSession::AwaitingHost { edit, batch: published };
+                    self.status = "Waiting for Photoshop…".into();
+                    self.trim_idle();
+                }
+                workers::BatchPoll::Failed(error) => {
+                    self.status = crate::failure("Send", &error);
+                    self.bridge_reply(bridge::OutboundMessage::Error {
+                        id: edit.id.clone(),
+                        message: self.status.clone(),
+                    });
+                    self.session = BridgeSession::Ready(edit);
+                    self.trim_idle();
+                }
+            }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_detached_bridge_send(
+    lane: Arc<Gpu>,
+    readback_lane: Arc<Gpu>,
+    cancel: &AtomicBool,
+    done_layers: &AtomicUsize,
+    ctx: &egui::Context,
+    session: &bridge::Edit,
+    detached: DetachedHq,
+    selected_id: u64,
+    icc: Option<Vec<u8>>,
+    project_path: bridge::AbsolutePath,
+    project: moya_project::Project,
+) -> anyhow::Result<Option<(workers::PendingBatch, bridge::ResultMessage)>> {
+    let depth: SampleDepth = session.document.depth.into();
+    let target: Depth = session.document.depth.into();
+    let host_is_float = session.document.depth.is_float();
+    let request = RenderRequest {
+        mode: RenderMode::Hq,
+        view: ViewFlags { xray: false, solo: false, host_is_float },
+        selected: Some(selected_id),
+        solo_layer: None,
+        want_composite: session.return_mode == bridge::ReturnMode::Composite,
+        want_glow_composite: false,
+        want_layer_glows: false,
+        want_xray: false,
+    };
+    let mut batch = workers::SendBatchBuilder::new(ctx.clone(), readback_lane);
+    let stem = session.source.file_stem().unwrap_or_default().to_string_lossy();
+    let layer_path = |index: usize| session.source.with_file_name(format!("{stem}.moya-layer-{}.tif", index + 1));
+    let rendered = lane.capture_errors(|| -> anyhow::Result<Option<bridge::ResultPayload>> {
+        let (mut renderer, layers) = detached.into_parts(lane.clone());
+        let inputs: Vec<_> = layers.iter().map(|layer| LayerInputs {
+            settings: &layer.settings,
+            mask: layer.mask.as_ref(),
+            mask_generation: layer.mask_generation,
+        }).collect();
+        match session.return_mode {
+            bridge::ReturnMode::Composite => {
+                let output = renderer.render_with_progress(&inputs, &request, |done| {
+                    done_layers.store(done, Ordering::Relaxed);
+                    ctx.request_repaint();
+                });
+                if cancel.load(Ordering::Relaxed) || lane.cancelled() {
+                    lane.discard_pending();
+                    return Ok(None);
+                }
+                let path = session.source.with_file_name(format!("{stem}.moya.tif"));
+                let from = if !layers.iter().any(|layer| layer.settings.visible) { target }
+                    else if host_is_float { Depth::Float } else { Depth::Eight };
+                let image = output.composite.as_ref().ok_or_else(|| anyhow::anyhow!("Missing rendered composite"))?;
+                let export = bridge_image(&lane, image, from, target, depth, false, &icc);
+                // Flush producing lane before `SendWriter`'s readback lane copies rows.
+                lane.flush();
+                batch.push(path.as_path().to_owned(), export)?;
+                Ok(Some(bridge::ResultPayload::Composite(path)))
+            }
+            bridge::ReturnMode::Layers => {
+                stream_layer_glows(&lane, &mut renderer, &inputs, &request, target, depth, &icc, |index, image| {
+                    if cancel.load(Ordering::Relaxed) || lane.cancelled() {
+                        anyhow::bail!("cancelled");
+                    }
+                    lane.flush();
+                    done_layers.fetch_add(1, Ordering::Relaxed);
+                    ctx.request_repaint();
+                    batch.push(layer_path(index).as_path().to_owned(), image)
+                })?;
+                if cancel.load(Ordering::Relaxed) || lane.cancelled() {
+                    lane.discard_pending();
+                    return Ok(None);
+                }
+                let returned = layers.iter().enumerate().map(|(index, layer)| {
+                    bridge::ResultLayer {
+                        path: layer_path(index),
+                        name: layer.settings.name.clone(),
+                        blend: match layer.settings.blend {
+                            LayerBlend::Auto if host_is_float => bridge::LayerBlend::LinearDodge,
+                            LayerBlend::Auto | LayerBlend::Screen => bridge::LayerBlend::Screen,
+                            LayerBlend::LinearDodge => bridge::LayerBlend::LinearDodge,
+                            LayerBlend::Lighten => bridge::LayerBlend::Lighten,
+                            LayerBlend::Normal => bridge::LayerBlend::Normal,
+                        },
+                        opacity: bridge::PercentOpacity::from_unit(layer.settings.opacity),
+                        visible: layer.settings.visible,
+                    }
+                }).collect();
+                Ok(Some(bridge::ResultPayload::Layers(returned)))
+            }
+        }
+    })??;
+    let Some(payload) = rendered else { return Ok(None); };
+    let result = bridge::ResultMessage {
+        id: session.id.clone(),
+        depth: session.document.depth,
+        payload,
+        project_path: project_path.clone(),
+    };
+    let pending = batch.finish(project_path.into_path_buf(), project);
+    Ok(Some((pending, result)))
 }
 
 fn bridge_image(gpu: &Gpu, image: &Image, from: Depth, to: Depth, depth: SampleDepth, opaque: bool, icc: &Option<Vec<u8>>) -> workers::ExportImage {
@@ -238,8 +386,9 @@ fn stream_layer_glows(
 mod tests {
     use super::*;
     use moya_core::{LayerInput, LayerSettings};
+    use moya_gpu::Chunking;
     use moya_pipeline::Document;
-    use std::sync::Arc;
+    use std::time::Duration;
 
     const SIZE: u32 = 128;
 
@@ -338,5 +487,86 @@ mod tests {
             let image = u64::from(SIZE * SIZE) * 16;
             assert!(peaks[1] <= peaks[0] + image + 4096 && peaks[2] <= peaks[1], "{depth:?}: peak grows with layers: {peaks:?}");
         }
+    }
+
+    #[test]
+    fn detached_chunked_hq_matches_synchronous_render_and_preserves_ui_caches() {
+        let gpu = Arc::new(Gpu::new_blocking().expect("headless GPU"));
+        let gray: Vec<u16> = (0..SIZE * SIZE).map(|p| (p * 13 % 65535) as u16).collect();
+        let masks: Vec<Option<Image>> = (0..4).map(|i| (i % 2 == 0).then(|| gpu.upload_mask_u16(SIZE, SIZE, &gray))).collect();
+        let settings = settings(4);
+        let mut ui_doc = Document::new(gpu.clone(), source(&gpu), Depth::Float);
+        // Prime the UI Draft cache first; detaching HQ must NOT evict it.
+        let draft_req = RenderRequest {
+            mode: RenderMode::Draft,
+            view: ViewFlags { xray: false, solo: false, host_is_float: true },
+            selected: Some(1),
+            solo_layer: None,
+            want_composite: true,
+            want_glow_composite: false,
+            want_layer_glows: false,
+            want_xray: false,
+        };
+        let _ = ui_doc.render(&test_inputs(&settings, &masks), &draft_req);
+        assert!(ui_doc.layer_glow(1).is_some(), "UI Draft cache primed");
+
+        let detached = ui_doc.detach_hq(&test_inputs(&settings, &masks));
+        assert!(ui_doc.layer_glow(1).is_some(), "detaching HQ leaves UI Draft cache intact");
+
+        let dir = tempfile::tempdir().unwrap();
+        let bg_files: Vec<Vec<u8>> = std::thread::spawn({
+            let gpu = gpu.clone();
+            let dir = dir.path().to_owned();
+            move || {
+                let lane = Arc::new(gpu.lane());
+                // Force small max_pixels (2048 px = 16 rows at 128w) so every dispatch exercises 16-row tiling.
+                lane.set_chunking(Some(Chunking {
+                    max_pixels: 2048,
+                    target: Duration::from_millis(1),
+                    duty: 1.0,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                }));
+                let (mut bg_doc, bg_layers) = detached.into_parts(lane.clone());
+                let inputs: Vec<_> = bg_layers.iter().map(|l| LayerInputs {
+                    settings: &l.settings,
+                    mask: l.mask.as_ref(),
+                    mask_generation: l.mask_generation,
+                }).collect();
+                let req = RenderRequest {
+                    mode: RenderMode::Hq,
+                    view: ViewFlags { xray: false, solo: false, host_is_float: true },
+                    selected: Some(1),
+                    solo_layer: None,
+                    want_composite: false,
+                    want_glow_composite: false,
+                    want_layer_glows: false,
+                    want_xray: false,
+                };
+                stream_layer_glows(&lane, &mut bg_doc, &inputs, &req, Depth::Float, SampleDepth::F32, &None, |i, img| {
+                    lane.flush();
+                    img.save(&lane, &dir.join(format!("bg-{i}.tif")))
+                }).unwrap();
+                lane.trim_idle(0);
+                (0..4).map(|i| std::fs::read(dir.join(format!("bg-{i}.tif"))).unwrap()).collect()
+            }
+        }).join().unwrap();
+
+        // Compare byte-for-byte against synchronous main-lane HQ stream_layer_glows.
+        let mut sync_doc = Document::new(gpu.clone(), source(&gpu), Depth::Float);
+        let req = RenderRequest {
+            mode: RenderMode::Hq,
+            view: ViewFlags { xray: false, solo: false, host_is_float: true },
+            selected: Some(1),
+            solo_layer: None,
+            want_composite: false,
+            want_glow_composite: false,
+            want_layer_glows: false,
+            want_xray: false,
+        };
+        stream_layer_glows(&gpu, &mut sync_doc, &test_inputs(&settings, &masks), &req, Depth::Float, SampleDepth::F32, &None, |i, img| {
+            img.save(&gpu, &dir.path().join(format!("sync-{i}.tif")))
+        }).unwrap();
+        let sync_files: Vec<Vec<u8>> = (0..4).map(|i| std::fs::read(dir.path().join(format!("sync-{i}.tif"))).unwrap()).collect();
+        assert_eq!(bg_files, sync_files, "chunked background HQ TIFFs must be byte-identical to synchronous HQ");
     }
 }

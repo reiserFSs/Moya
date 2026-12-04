@@ -1,7 +1,7 @@
 //! Image file I/O, preserving stored color values and ICC profiles without color conversion.
-use std::{fs::File, io::{BufReader, BufWriter, Write}, path::Path};
+use std::{fs::File, io::{BufRead, BufReader, BufWriter, Cursor, Seek, SeekFrom, Write}, path::Path};
 use anyhow::{Context, Result, bail, ensure};
-use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder};
+use image::{ColorType, DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder};
 
 mod psd;
 mod streaming;
@@ -46,28 +46,47 @@ pub fn load_with_limits(path: &Path, limits: LoadLimits) -> Result<Picture> {
     if matches!(extension(path).as_str(), "psd" | "psb") {
         return psd::load(path, limits).with_context(|| format!("loading {}", path.display()));
     }
-    let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
+    let file = BufReader::with_capacity(256 * 1024, File::open(path)?);
+    decode_stream(file, limits, &path.display().to_string())
+}
+
+/// Decodes an image directly from an in-memory byte slice (e.g. embedded `.moya` sources)
+/// without writing a temporary copy to disk.
+pub fn load_bytes(file_name: &str, bytes: &[u8]) -> Result<Picture> {
+    load_bytes_with_limits(file_name, bytes, LoadLimits::default())
+}
+
+pub fn load_bytes_with_limits(file_name: &str, bytes: &[u8], limits: LoadLimits) -> Result<Picture> {
+    if matches!(extension(Path::new(file_name)).as_str(), "psd" | "psb") {
+        return psd::load_bytes(file_name, bytes, limits);
+    }
+    decode_stream(Cursor::new(bytes), limits, file_name)
+}
+
+fn decode_stream<R: BufRead + Seek>(mut file: R, limits: LoadLimits, label: &str) -> Result<Picture> {
+    let mut reader = image::ImageReader::new(&mut file).with_guessed_format()?;
     let mut decoder_limits = image::Limits::default();
     decoder_limits.max_image_width = Some(16384);
     decoder_limits.max_image_height = Some(16384);
     decoder_limits.max_alloc = Some(limits.max_bytes);
     reader.limits(decoder_limits);
     let format = reader.format();
-    let mut decoder = reader.into_decoder().with_context(|| format!("opening {}", path.display()))?;
+    let mut decoder = reader.into_decoder().with_context(|| format!("opening {label}"))?;
     let (width, height) = decoder.dimensions();
     limits.check(width, height)?;
-    ensure!(decoder.total_bytes() <= limits.max_bytes, "decoder storage exceeds byte limit");
+    let total_bytes = decoder.total_bytes();
+    ensure!(total_bytes <= limits.max_bytes, "decoder storage exceeds byte limit");
     let mut icc_profile = decoder.icc_profile()?;
-    let depth = match decoder.color_type() {
-        image::ColorType::L16 | image::ColorType::La16 | image::ColorType::Rgb16 | image::ColorType::Rgba16 => SampleDepth::U16,
-        image::ColorType::Rgb32F | image::ColorType::Rgba32F => SampleDepth::F32,
+    let color = decoder.color_type();
+    let depth = match color {
+        ColorType::L16 | ColorType::La16 | ColorType::Rgb16 | ColorType::Rgba16 => SampleDepth::U16,
+        ColorType::Rgb32F | ColorType::Rgba32F => SampleDepth::F32,
         _ => SampleDepth::U8,
     };
-    let image = DynamicImage::from_decoder(decoder)?.into_rgba32f();
-    let (width, height) = image.dimensions();
-    let mut rgba = image.into_raw();
+    let mut rgba = decode_rgba32f(decoder, color, width, height, total_bytes as usize)?;
     if format == Some(image::ImageFormat::Tiff) {
-        let mut tags = tiff::decoder::Decoder::new(BufReader::new(File::open(path)?))?;
+        file.seek(SeekFrom::Start(0))?;
+        let mut tags = tiff::decoder::Decoder::new(&mut file)?;
         icc_profile = tags.find_tag(tiff::tags::Tag::IccProfile)?
             .map(|value| value.into_u8_vec()).transpose()?;
         if let Some(extra) = tags.find_tag_unsigned_vec::<u16>(tiff::tags::Tag::ExtraSamples)? {
@@ -82,6 +101,148 @@ pub fn load_with_limits(path: &Path, limits: LoadLimits) -> Result<Picture> {
         }
     }
     Ok(Picture { width, height, depth, rgba, icc_profile })
+}
+
+/// Decodes directly into a single RGBA32F allocation and expands narrower pixel formats
+/// backwards in-place, halving peak decode RAM and eliminating a second full-image copy.
+fn decode_rgba32f<D: ImageDecoder>(decoder: D, color: ColorType, width: u32, height: u32, total_bytes: usize) -> Result<Vec<f32>> {
+    let pixels = width as usize * height as usize;
+    let supported = matches!(color,
+        ColorType::L8 | ColorType::La8 | ColorType::Rgb8 | ColorType::Rgba8
+        | ColorType::L16 | ColorType::La16 | ColorType::Rgb16 | ColorType::Rgba16
+        | ColorType::Rgb32F | ColorType::Rgba32F);
+    if !supported || total_bytes > pixels * 16 {
+        return Ok(DynamicImage::from_decoder(decoder)?.into_rgba32f().into_raw());
+    }
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(pixels * 4).context("allocating decoded RGBA32F buffer")?;
+    rgba.resize(pixels * 4, 0.0);
+    decoder.read_image(&mut bytemuck::cast_slice_mut::<f32, u8>(&mut rgba)[..total_bytes])?;
+    match color {
+        ColorType::Rgba32F => {}
+        ColorType::Rgb32F => {
+            let mut buf = [0.0f32; 3 * 1024];
+            for base in (0..pixels).step_by(1024).rev() {
+                let n = (pixels - base).min(1024);
+                buf[..n * 3].copy_from_slice(&rgba[base * 3..(base + n) * 3]);
+                for (dst, src) in rgba[base * 4..(base + n) * 4].chunks_exact_mut(4).zip(buf[..n * 3].chunks_exact(3)) {
+                    dst.copy_from_slice(&[src[0], src[1], src[2], 1.0]);
+                }
+            }
+        }
+        ColorType::Rgba16 => expand_1to1_u16(&mut rgba, pixels * 4),
+        ColorType::Rgb16 => {
+            let mut buf = [0u16; 3 * 1024];
+            for base in (0..pixels).step_by(1024).rev() {
+                let n = (pixels - base).min(1024);
+                buf[..n * 3].copy_from_slice(&bytemuck::cast_slice::<f32, u16>(&rgba)[base * 3..(base + n) * 3]);
+                for (dst, src) in rgba[base * 4..(base + n) * 4].chunks_exact_mut(4).zip(buf[..n * 3].chunks_exact(3)) {
+                    dst.copy_from_slice(&[u16_to_f32(src[0]), u16_to_f32(src[1]), u16_to_f32(src[2]), 1.0]);
+                }
+            }
+        }
+        ColorType::La16 => {
+            let mut buf = [0u16; 2 * 1024];
+            for base in (0..pixels).step_by(1024).rev() {
+                let n = (pixels - base).min(1024);
+                buf[..n * 2].copy_from_slice(&bytemuck::cast_slice::<f32, u16>(&rgba)[base * 2..(base + n) * 2]);
+                for (dst, src) in rgba[base * 4..(base + n) * 4].chunks_exact_mut(4).zip(buf[..n * 2].chunks_exact(2)) {
+                    let (l, a) = (u16_to_f32_mul(src[0]), u16_to_f32_mul(src[1]));
+                    dst.copy_from_slice(&[l, l, l, a]);
+                }
+            }
+        }
+        ColorType::L16 => {
+            let mut buf = [0u16; 1024];
+            for base in (0..pixels).step_by(1024).rev() {
+                let n = (pixels - base).min(1024);
+                buf[..n].copy_from_slice(&bytemuck::cast_slice::<f32, u16>(&rgba)[base..base + n]);
+                for (dst, &v) in rgba[base * 4..(base + n) * 4].chunks_exact_mut(4).zip(&buf[..n]) {
+                    let l = u16_to_f32_mul(v);
+                    dst.copy_from_slice(&[l, l, l, 1.0]);
+                }
+            }
+        }
+        ColorType::Rgba8 => expand_1to1_u8(&mut rgba, pixels * 4),
+        ColorType::Rgb8 => {
+            let mut buf = [0u8; 3 * 1024];
+            for base in (0..pixels).step_by(1024).rev() {
+                let n = (pixels - base).min(1024);
+                buf[..n * 3].copy_from_slice(&bytemuck::cast_slice::<f32, u8>(&rgba)[base * 3..(base + n) * 3]);
+                for (dst, src) in rgba[base * 4..(base + n) * 4].chunks_exact_mut(4).zip(buf[..n * 3].chunks_exact(3)) {
+                    dst.copy_from_slice(&[f32::from(src[0]) / 255.0, f32::from(src[1]) / 255.0, f32::from(src[2]) / 255.0, 1.0]);
+                }
+            }
+        }
+        ColorType::La8 => {
+            let mut buf = [0u8; 2 * 1024];
+            for base in (0..pixels).step_by(1024).rev() {
+                let n = (pixels - base).min(1024);
+                buf[..n * 2].copy_from_slice(&bytemuck::cast_slice::<f32, u8>(&rgba)[base * 2..(base + n) * 2]);
+                for (dst, src) in rgba[base * 4..(base + n) * 4].chunks_exact_mut(4).zip(buf[..n * 2].chunks_exact(2)) {
+                    let (l, a) = (u8_to_f32_mul(src[0]), u8_to_f32_mul(src[1]));
+                    dst.copy_from_slice(&[l, l, l, a]);
+                }
+            }
+        }
+        ColorType::L8 => {
+            let mut buf = [0u8; 1024];
+            for base in (0..pixels).step_by(1024).rev() {
+                let n = (pixels - base).min(1024);
+                buf[..n].copy_from_slice(&bytemuck::cast_slice::<f32, u8>(&rgba)[base..base + n]);
+                for (dst, &v) in rgba[base * 4..(base + n) * 4].chunks_exact_mut(4).zip(&buf[..n]) {
+                    let l = u8_to_f32_mul(v);
+                    dst.copy_from_slice(&[l, l, l, 1.0]);
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok(rgba)
+}
+
+#[inline(always)]
+fn u8_to_f32_mul(v: u8) -> f32 { f32::from(v) * (1.0 / 255.0) }
+
+#[inline(always)]
+fn u16_to_f32_mul(v: u16) -> f32 { f32::from(v) * (1.0 / 65535.0) }
+
+#[inline(always)]
+fn u16_to_f32(v: u16) -> f32 { f32::from(v) / 65535.0 }
+
+fn expand_1to1_u16(rgba: &mut [f32], samples: usize) {
+    // Upper half of destination is disjoint from packed u16 input in the lower half.
+    let mid = samples / 2;
+    let (lo, hi) = rgba.split_at_mut(mid);
+    let hi_src = &bytemuck::cast_slice::<f32, u16>(lo)[mid..samples];
+    for (dst, &v) in hi.iter_mut().zip(hi_src) {
+        *dst = u16_to_f32(v);
+    }
+    let mut buf = [0u16; 4096];
+    for base in (0..mid).step_by(4096).rev() {
+        let n = (mid - base).min(4096);
+        buf[..n].copy_from_slice(&bytemuck::cast_slice::<f32, u16>(lo)[base..base + n]);
+        for (dst, &v) in lo[base..base + n].iter_mut().zip(&buf[..n]) {
+            *dst = u16_to_f32(v);
+        }
+    }
+}
+
+fn expand_1to1_u8(rgba: &mut [f32], samples: usize) {
+    let quarter = samples / 4;
+    let (lo, hi) = rgba.split_at_mut(quarter);
+    let hi_src = &bytemuck::cast_slice::<f32, u8>(lo)[quarter..samples];
+    for (dst, &v) in hi.iter_mut().zip(hi_src) {
+        *dst = f32::from(v) / 255.0;
+    }
+    let mut buf = [0u8; 4096];
+    for base in (0..quarter).step_by(4096).rev() {
+        let n = (quarter - base).min(4096);
+        buf[..n].copy_from_slice(&bytemuck::cast_slice::<f32, u8>(lo)[base..base + n]);
+        for (dst, &v) in lo[base..base + n].iter_mut().zip(&buf[..n]) {
+            *dst = f32::from(v) / 255.0;
+        }
+    }
 }
 
 /// Format from extension: png (8/16), tif/tiff (8/16/32), exr (f32), jpg (8).
@@ -278,6 +439,7 @@ mod tests {
         image.write_data(&[0.125, 0.25, 0.5, 0.25])?;
         drop(encoder);
         assert_eq!(load(&path)?.rgba, [0.5, 1.0, 2.0, 0.25]);
+        assert_eq!(load_bytes("assoc.tiff", &std::fs::read(&path)?)?.rgba, [0.5, 1.0, 2.0, 0.25]);
         Ok(())
     }
 
@@ -341,6 +503,51 @@ mod tests {
         let pic = Picture { width: 1, height: 1, depth: SampleDepth::F32, rgba: vec![0.0;4], icc_profile: None };
         assert!(save(&path, &pic, SampleDepth::F32).is_err());
         assert_eq!(std::fs::read(path)?, b"keep");
+        Ok(())
+    }
+
+    #[test]
+    fn in_place_decode_matches_dynamic_image_across_all_color_types() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        // 257 * 256 = 65,792 pixels: covers all 256 u8 values, all 65,536 u16 values,
+        // and exercises multi-chunk + split-half boundaries.
+        let (w, h) = (257u32, 256u32);
+        let n = (w * h) as usize;
+        let u8_data = |ch: usize| -> Vec<u8> { (0..n * ch).map(|i| (i % 256) as u8).collect() };
+        let u16_data = |ch: usize| -> Vec<u16> { (0..n * ch).map(|i| (i % 65536) as u16).collect() };
+        for (name, ext, ct, raw) in [
+            ("l8", "png", ExtendedColorType::L8, u8_data(1)),
+            ("la8", "png", ExtendedColorType::La8, u8_data(2)),
+            ("rgb8", "png", ExtendedColorType::Rgb8, u8_data(3)),
+            ("rgba8", "png", ExtendedColorType::Rgba8, u8_data(4)),
+            ("l16", "png", ExtendedColorType::L16, bytemuck::cast_slice(&u16_data(1)).to_vec()),
+            ("la16", "png", ExtendedColorType::La16, bytemuck::cast_slice(&u16_data(2)).to_vec()),
+            ("rgb16", "png", ExtendedColorType::Rgb16, bytemuck::cast_slice(&u16_data(3)).to_vec()),
+            ("rgba16", "png", ExtendedColorType::Rgba16, bytemuck::cast_slice(&u16_data(4)).to_vec()),
+        ] {
+            let path = dir.path().join(format!("{name}.{ext}"));
+            let mut file = BufWriter::new(File::create(&path)?);
+            image::codecs::png::PngEncoder::new(&mut file).write_image(&raw, w, h, ct)?;
+            file.flush()?;
+            drop(file);
+            let actual = load(&path)?;
+            let expected = image::ImageReader::open(&path)?.decode()?.into_rgba32f().into_raw();
+            let actual_bits: Vec<u32> = actual.rgba.iter().map(|v| v.to_bits()).collect();
+            let expected_bits: Vec<u32> = expected.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(actual_bits, expected_bits, "bitwise mismatch on {name}");
+        }
+        // Rgb32F and Rgba32F via OpenEXR
+        for (name, ct, ch) in [("rgb32f", ExtendedColorType::Rgb32F, 3usize), ("rgba32f", ExtendedColorType::Rgba32F, 4usize)] {
+            let floats: Vec<f32> = (0..n * ch).map(|i| (i as f32 - 400.0) * 0.0125).collect();
+            let path = dir.path().join(format!("{name}.exr"));
+            image::codecs::openexr::OpenExrEncoder::new(File::create(&path)?)
+                .write_image(bytemuck::cast_slice(&floats), w, h, ct)?;
+            let actual = load(&path)?;
+            let expected = image::ImageReader::open(&path)?.decode()?.into_rgba32f().into_raw();
+            let actual_bits: Vec<u32> = actual.rgba.iter().map(|v| v.to_bits()).collect();
+            let expected_bits: Vec<u32> = expected.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(actual_bits, expected_bits, "bitwise mismatch on {name}");
+        }
         Ok(())
     }
 }

@@ -12,6 +12,41 @@ pub struct LayerInputs<'a> {
     pub mask_generation: u64,
 }
 
+/// Owned per-layer input with a working-sized HQ mask snapshot, safe to move onto a worker thread.
+pub struct DetachedLayer {
+    pub settings: LayerSettings,
+    pub mask: Option<Image>,
+    pub mask_generation: u64,
+}
+
+/// Self-contained HQ render payload (`Send`) detached from the UI thread's [`Document`].
+/// Running this on a chunked background `Gpu` lane produces bit-identical HQ outputs without
+/// clearing or mutating the UI thread's Draft or Refined caches.
+pub struct DetachedHq {
+    source: Arc<Image>,
+    host_depth: Depth,
+    layers: Vec<DetachedLayer>,
+}
+
+impl DetachedHq {
+    pub fn into_parts(self, lane: Arc<Gpu>) -> (Document, Vec<DetachedLayer>) {
+        let geometry = DocGeometry { orig_w: self.source.width(), orig_h: self.source.height() };
+        let doc = Document {
+            gpu: lane,
+            source: self.source,
+            host_depth: self.host_depth,
+            geometry,
+            layers: HashMap::new(),
+            grids: Vec::new(),
+            generation: 0,
+            budget: CACHE_BYTES,
+            refined: HashMap::new(),
+            id: 0,
+        };
+        (doc, self.layers)
+    }
+}
+
 pub struct RenderRequest {
     pub mode: RenderMode,
     pub view: ViewFlags,
@@ -30,22 +65,57 @@ pub struct DocumentOutput {
     pub xray: Option<Image>,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Stamp { id: u64, generation: u64, opacity: u32, blend: LayerBlend }
+
+/// Source identity of a prepared working grid: either the document's original image or a specific
+/// `Below` composite generation (guaranteed nonzero, never colliding with `Original`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GridSource {
+    Original,
+    Below(std::num::NonZeroU64),
+}
+
+/// Encodes what input a cached layer stage chain is bound to, eliminating coupled `Option`s and
+/// magic `0` sentinels (`Original` never has a generation; `Below` always has `mode` + `NonZeroU64`).
+#[derive(Debug, PartialEq)]
+enum LayerInputBinding {
+    Unbound,
+    Original,
+    Below { stamps: Vec<Stamp>, mode: RenderMode, generation: std::num::NonZeroU64 },
+}
+
+impl LayerInputBinding {
+    fn grid_source(&self) -> GridSource {
+        match self {
+            Self::Unbound | Self::Original => GridSource::Original,
+            Self::Below { generation, .. } => GridSource::Below(*generation),
+        }
+    }
+
+    fn matches(&self, input: LayerInput, stamps: &[Stamp], mode: RenderMode) -> bool {
+        match (self, input) {
+            (Self::Original, LayerInput::Original) => true,
+            (Self::Below { stamps: prev, mode: prev_mode, .. }, LayerInput::Below) => {
+                prev.as_slice() == stamps && *prev_mode == mode
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Everything that determines a Draft layer's finished glow. Blend and opacity are composite-time only.
 #[derive(Clone, PartialEq)]
-struct FinishedKey { params: Params, input_generation: u64, mask_generation: u64, has_mask: bool, working: WorkingKey, solo: bool, host_is_float: bool }
+struct FinishedKey { params: Params, input: GridSource, mask_generation: u64, has_mask: bool, working: WorkingKey, solo: bool, host_is_float: bool }
 /// The images the stack loop consumes, kept so an unchanged layer never touches its stage chain.
 struct Finished { key: FinishedKey, glow: Image, working_glow: Image, generation: u64 }
 struct LayerCache {
     stages: LayerStages,
     finished: Option<Finished>,
-    input: Option<Vec<Stamp>>,
-    input_mode: Option<RenderMode>,
-    input_generation: u64,
+    input: LayerInputBinding,
     has_mask: bool,
 }
-struct Grid { input: u64, working: Arc<Working> }
+struct Grid { input: GridSource, working: Arc<Working> }
 
 /// One source and one bounded stage-cache budget for the entire bottom-to-top stack.
 pub struct Document {
@@ -75,6 +145,23 @@ impl Document {
 
     pub fn source(&self) -> &Image { &self.source }
 
+    /// Snapshot the source reference and working-sized HQ masks (<0.5 ms on GPU) and flush the
+    /// owning lane so an HQ render can execute off-thread on a dedicated chunked `Gpu` lane.
+    pub fn detach_hq(&self, layers: &[LayerInputs<'_>]) -> DetachedHq {
+        let snapshots = LayerStages::shared(self.gpu.clone(), self.source.clone(), self.host_depth);
+        let captured = layers.iter().map(|input| DetachedLayer {
+            settings: input.settings.clone(),
+            mask: input.mask.map(|mask| snapshots.snapshot_mask(mask, RenderMode::Hq)),
+            mask_generation: input.mask_generation,
+        }).collect();
+        self.gpu.flush();
+        DetachedHq {
+            source: self.source.clone(),
+            host_depth: self.host_depth,
+            layers: captured,
+        }
+    }
+
     /// A layer's retained Draft glow (8-bit, working size) and its generation, if cached.
     /// The generation changes whenever the glow's content may have changed.
     pub fn layer_glow(&self, id: u64) -> Option<(&Image, u64)> {
@@ -93,7 +180,16 @@ impl Document {
     }
 
     pub fn render(&mut self, layers: &[LayerInputs<'_>], request: &RenderRequest) -> DocumentOutput {
-        self.render_inner(layers, request, |_, _, _| {}, true, None)
+        self.render_inner(layers, request, |_, _, _| {}, true, None, None)
+    }
+
+    pub fn render_with_progress(
+        &mut self,
+        layers: &[LayerInputs<'_>],
+        request: &RenderRequest,
+        mut progress: impl FnMut(usize),
+    ) -> DocumentOutput {
+        self.render_inner(layers, request, |_, _, _| {}, true, None, Some(&mut progress))
     }
 
     /// Like `render` with layer glows, but hands each layer's glow (hidden layers included, bottom to
@@ -102,19 +198,25 @@ impl Document {
     /// early. `request.want_layer_glows` is ignored; the output's `layer_glows` stays empty.
     pub fn render_layer_glows(&mut self, layers: &[LayerInputs<'_>], request: &RenderRequest,
         mut sink: impl FnMut(u64, Image) -> bool) -> DocumentOutput {
-        self.render_inner(layers, request, |_, _, _| {}, true, Some(&mut sink))
+        self.render_inner(layers, request, |_, _, _| {}, true, Some(&mut sink), None)
     }
 
     /// Checkpoints retain their historical names on single-layer documents.
     /// Every layer runs its full stage chain so each checkpoint fires; finished results are not reused.
     pub fn render_with_checkpoints(&mut self, layers: &[LayerInputs<'_>], req: &RenderRequest,
         checkpoint: impl FnMut(&str, &Image, Depth)) -> DocumentOutput {
-        self.render_inner(layers, req, checkpoint, false, None)
+        self.render_inner(layers, req, checkpoint, false, None, None)
+    }
+
+    fn next_generation(&mut self) -> std::num::NonZeroU64 {
+        self.generation = self.generation.checked_add(1).expect("document generation overflow");
+        std::num::NonZeroU64::new(self.generation).expect("nonzero generation")
     }
 
     fn render_inner(&mut self, layers: &[LayerInputs<'_>], req: &RenderRequest,
         mut checkpoint: impl FnMut(&str, &Image, Depth), cache_finished: bool,
-        mut sink: Option<&mut dyn FnMut(u64, Image) -> bool>) -> DocumentOutput {
+        mut sink: Option<&mut dyn FnMut(u64, Image) -> bool>,
+        mut progress: Option<&mut dyn FnMut(usize)>) -> DocumentOutput {
         if req.mode == RenderMode::Hq { self.clear_caches(); }
         if req.mode == RenderMode::Draft { self.invalidate_refine(layers, &req.view); }
         self.layers.retain(|id, _| layers.iter().any(|l| l.settings.id == *id));
@@ -127,25 +229,33 @@ impl Document {
         let (w,h) = if req.mode == RenderMode::Hq { (self.geometry.orig_w,self.geometry.orig_h) }
             else { self.geometry.working_size(req.mode) };
         let g = self.gpu.clone();
+        let (cw,ch)=self.geometry.working_size(RenderMode::Hq);
+        let mut capped_source: Option<Image> = None;
+        let ensure_capped = |capped: &mut Option<Image>, g: &Gpu, src: &Image, host_depth: Depth| -> Option<Image> {
+            if (cw, ch) == (src.width(), src.height()) { return None; }
+            Some(capped.get_or_insert_with(|| {
+                let resized = g.resize_bicubic(src, cw, ch);
+                if host_depth == Depth::Float { resized } else { g.convert_depth(&resized, host_depth, host_depth) }
+            }).clone())
+        };
         let source = if (w,h)==(self.source.width(),self.source.height()) { self.source.as_ref().clone() }
-            else if let Some(grid)=self.grids.iter().find(|grid|grid.input==0 && grid.working.key.mode==req.mode) {
+            else if let Some(grid)=self.grids.iter().find(|grid|grid.input==GridSource::Original && grid.working.key.mode==req.mode) {
                 grid.working.source.clone()
             } else {
+                let cap = ensure_capped(&mut capped_source, &g, &self.source, self.host_depth);
                 let mut preparer=LayerStages::shared(g.clone(),self.source.clone(),self.host_depth);
-                preparer.prepare(&Params::default(),req.mode);
-                self.generation+=1;
-                Arc::get_mut(preparer.working.as_mut().unwrap()).unwrap().generation=self.generation;
+                preparer.prepare_with_capped(&Params::default(),req.mode,cap.as_ref());
+                let generation = self.next_generation().get();
+                Arc::get_mut(preparer.working.as_mut().unwrap()).unwrap().generation=generation;
                 let working=preparer.working.take().unwrap();
                 let source=working.source.clone();
-                if req.mode == RenderMode::Draft { self.grids.push(Grid{input:0,working}); }
+                if req.mode == RenderMode::Draft { self.grids.push(Grid{input:GridSource::Original,working}); }
                 source
             };
         let mut below = source.clone();
         let working_size=self.geometry.working_size(req.mode);
         let mut below_working=if last_below.is_some() && working_size!=(w,h) {
-            let mut preparer=LayerStages::shared(g.clone(),self.source.clone(),self.host_depth);
-            preparer.prepare(&Params::default(),req.mode);
-            Some(preparer.working.as_ref().unwrap().source.clone())
+            ensure_capped(&mut capped_source, &g, &self.source, self.host_depth)
         } else {None};
         let xray_base=xray_view.then(|| {
             if req.view.solo { g.fill(w,h,[0.;4]) } else { below.clone() }
@@ -155,26 +265,35 @@ impl Document {
         let mut layer_glows = Vec::new();
         let mut xray = None;
         let mut stamps = Vec::new();
+        let mut completed = 0usize;
         for (index,input) in layers.iter().enumerate() {
+            if g.cancelled() { break; }
             let mut settings=input.settings.clone(); settings.sanitize();
             let visible=settings.visible;
             if !visible && !streaming { continue; }
             let id=settings.id;
+            let next_below_gen = (!self.layers.get(&id).is_some_and(|e| e.input.matches(settings.input, &stamps, req.mode))
+                && settings.input == LayerInput::Below)
+                .then(|| self.next_generation());
             let entry=self.layers.entry(id).or_insert_with(|| LayerCache {
                 stages:LayerStages::shared(g.clone(),self.source.clone(),self.host_depth),
-                finished:None,input:None,input_mode:None,input_generation:0,has_mask:false,
+                finished:None,input:LayerInputBinding::Unbound,has_mask:false,
             });
-            let signature=if settings.input==LayerInput::Below {Some(stamps.clone())} else {None};
-            if entry.input!=signature || (signature.is_some() && entry.input_mode!=Some(req.mode)) {
-                self.generation+=1;
-                entry.input_generation=if signature.is_some() {self.generation} else {0};
-                entry.input=signature;
-                entry.input_mode=Some(req.mode);
+            if !entry.input.matches(settings.input, &stamps, req.mode) {
+                entry.input = match settings.input {
+                    LayerInput::Original => LayerInputBinding::Original,
+                    LayerInput::Below => LayerInputBinding::Below {
+                        stamps: stamps.clone(),
+                        mode: req.mode,
+                        generation: next_below_gen.expect("allocated generation for Below transition"),
+                    },
+                };
                 entry.stages.source_is_working=settings.input==LayerInput::Below && req.mode==RenderMode::Draft;
-                entry.stages.source=if settings.input==LayerInput::Below {Arc::new(below.clone())} else {self.source.clone()};
+                entry.stages.source=if settings.input==LayerInput::Below && below_working.is_none() {Arc::new(below.clone())} else {self.source.clone()};
                 entry.stages.working=None;
                 entry.stages.clear_stage_cache();
             }
+            let grid_input = entry.input.grid_source();
             let has_mask=input.mask.is_some();
             let key=WorkingKey{mode:req.mode,highlights:settings.params.highlights,host_depth:self.host_depth};
             let want_xray=req.selected==Some(id) && (req.want_xray || (req.want_composite && req.view.xray));
@@ -183,7 +302,7 @@ impl Document {
                 && !xray_view;
             // X-Ray and the fast composite consume stage-chain outputs the finished entry does not keep.
             let cacheable=cache_finished && req.mode==RenderMode::Draft;
-            let finished_key=FinishedKey{params:settings.params.clone(),input_generation:entry.input_generation,
+            let finished_key=FinishedKey{params:settings.params.clone(),input:grid_input,
                 mask_generation:input.mask_generation,has_mask,working:key.clone(),solo:req.view.solo,host_is_float:req.view.host_is_float};
             let hit=entry.finished.as_ref().filter(|f|cacheable && !want_xray && !fast_composite && f.key==finished_key).map(|f|{
                 // composite/xray are never read on this path (see the bypass conditions above).
@@ -197,7 +316,7 @@ impl Document {
                     entry.has_mask=has_mask;
                     entry.stages.clear_stage_cache();
                 }
-                if let Some(grid)=self.grids.iter().find(|grid|grid.input==entry.input_generation && grid.working.key==key) {
+                if let Some(grid)=self.grids.iter().find(|grid|grid.input==grid_input && grid.working.key==key) {
                     entry.stages.working=Some(grid.working.clone());
                 } else {
                     entry.stages.working=None;
@@ -208,17 +327,27 @@ impl Document {
                             preparer.source_is_working=true;
                             preparer.prepare(&settings.params,req.mode);
                             entry.stages.working=preparer.working.take();
+                            if last_below == Some(index) {
+                                below_working = None;
+                            }
                         } else {entry.stages.prepare(&settings.params,req.mode);}
-                    } else {entry.stages.prepare(&settings.params,req.mode);}
-                    self.generation+=1;
+                    } else {
+                        let cap = ensure_capped(&mut capped_source, &g, &self.source, self.host_depth);
+                        entry.stages.prepare_with_capped(&settings.params,req.mode,cap.as_ref());
+                        if req.mode == RenderMode::Hq && !layers[index + 1..].iter().any(|l| (l.settings.visible || streaming) && l.settings.input == LayerInput::Original) {
+                            capped_source = None;
+                        }
+                    }
+                    self.generation = self.generation.checked_add(1).expect("document generation overflow");
+                    let working_gen = self.generation;
                     let working=Arc::get_mut(entry.stages.working.as_mut().unwrap()).expect("new working grid");
-                    working.generation=self.generation;
+                    working.generation=working_gen;
                     if req.mode == RenderMode::Draft {
-                        self.grids.push(Grid{input:entry.input_generation,working:entry.stages.working.as_ref().unwrap().clone()});
+                        self.grids.push(Grid{input:grid_input,working:entry.stages.working.as_ref().unwrap().clone()});
                     }
                 }
                 if req.view.xray && want_xray && !want_glows && !req.want_glow_composite {
-                    entry.stages.ensure_extraction(&settings.params);
+                    entry.stages.ensure_extraction(&settings.params,true);
                     let heatmap=entry.stages.output_heatmap(&entry.stages.heatmap_cache.as_ref().unwrap().images[0],&settings.params,req.mode);
                     let composite=xray_base.as_ref().map(|base| {
                         let base=g.convert_depth(base,self.host_depth,Depth::Eight);
@@ -254,11 +383,14 @@ impl Document {
             let linear_glow=((blends_below||blends_out) && depth==Depth::Float).then(||g.convert_depth(&output.glow,Depth::Eight,Depth::Float));
             let glow=linear_glow.as_ref().unwrap_or(&output.glow);
             if blends_below {
-                below=g.blend(&below,glow,blend,settings.opacity,1.,depth);
                 if let Some(base)=below_working.as_mut() {
-                    let small=&output.working_glow;
+                    let resized=((output.working_glow.width(),output.working_glow.height())!=(base.width(),base.height()))
+                        .then(||g.resize_bicubic(&output.working_glow,base.width(),base.height()));
+                    let small=resized.as_ref().unwrap_or(&output.working_glow);
                     let linear=(depth==Depth::Float).then(||g.convert_depth(small,Depth::Eight,Depth::Float));
                     *base=g.blend(base,linear.as_ref().unwrap_or(small),blend,settings.opacity,1.,depth);
+                } else {
+                    below=g.blend(&below,glow,blend,settings.opacity,1.,depth);
                 }
             }
             let mut keep_going=true;
@@ -287,7 +419,13 @@ impl Document {
             if visible {stamps.push(Stamp{id,generation:output_generation,opacity:settings.opacity.to_bits(),blend:settings.blend});}
             // Render one layer at a time and reclaim cached descendants before the next HQ layer.
             if req.mode == RenderMode::Hq { self.layers.remove(&id); } else { self.trim_cache(req.selected); }
+            completed += 1;
+            if let Some(cb) = progress.as_mut() { cb(completed); }
             if !keep_going { break; }
+        }
+        if g.cancelled() {
+            self.clear_caches();
+            return DocumentOutput { composite: None, glow_composite: None, layer_glows: Vec::new(), xray: None };
         }
         if req.want_composite && req.view.xray {
             if let Some(heatmap)=&xray {
@@ -330,12 +468,12 @@ impl Document {
     /// descendants-first across the rest, then finished results. The focus layer is the one being edited.
     fn trim_cache(&mut self, focus: Option<u64>) {
         // Drop unused Below grids as soon as their owning input changes or disappears.
-        self.grids.retain(|grid|grid.input==0 || self.layers.values().any(|l|l.input_generation==grid.input));
+        self.grids.retain(|grid|grid.input==GridSource::Original || self.layers.values().any(|l|l.input.grid_source()==grid.input));
         if self.retained_bytes()<=self.budget {return;}
         for (id,layer) in self.layers.iter_mut() {
             if Some(*id)!=focus && layer.finished.is_some() { layer.stages.clear_stage_cache(); layer.stages.working=None; }
         }
-        self.grids.retain(|grid|grid.input==0 || Arc::strong_count(&grid.working)>1);
+        self.grids.retain(|grid|grid.input==GridSource::Original || Arc::strong_count(&grid.working)>1);
         if self.retained_bytes()<=self.budget {return;}
         // Descendants first, across every layer: never strand a retained output behind evicted predecessors.
         macro_rules! evict {($($field:ident),*)=>{$(for layer in self.layers.values_mut() {layer.stages.$field=None;} if self.retained_bytes()<=self.budget {return;})*};}
@@ -347,7 +485,7 @@ impl Document {
             for layer in self.layers.values_mut() {
                 layer.stages.mask=None; layer.has_mask=false;
                 layer.stages.source=self.source.clone(); layer.stages.source_is_working=false;
-                layer.input=None; layer.input_mode=None; layer.input_generation=0;
+                layer.input=LayerInputBinding::Unbound;
             }
         }
     }

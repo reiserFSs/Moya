@@ -5,7 +5,7 @@ if [ "$(uname -s)" != Darwin ]; then
     echo "Installing the Moya Photoshop plugin requires macOS." >&2
     exit 1
 fi
-if pgrep -f '/Adobe Photoshop[^/]*\.app/Contents/MacOS/Adobe Photoshop' >/dev/null; then
+if ps -axo comm= | grep -Eq '/Adobe Photoshop[^/]*\.app/Contents/MacOS/Adobe Photoshop[^/]*$'; then
     echo "Quit Photoshop before installing the Moya plugin. Installation requires restarting Photoshop." >&2
     exit 1
 fi
@@ -19,6 +19,7 @@ python3 - "$root/ps-plugin" <<'PY'
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -77,12 +78,10 @@ try:
         staged = Path(work) / "plugin"
         previous = Path(work) / "previous"
         shutil.copytree(source, staged)
-        # Recheck after staging so Photoshop cannot already be open at the cutover.
-        running = subprocess.run(
-            ["pgrep", "-f", r"/Adobe Photoshop[^/]*\.app/Contents/MacOS/Adobe Photoshop"],
-            stdout=subprocess.DEVNULL, check=False,
-        )
-        if running.returncode != 1:
+        # Recheck executable paths (comm=, excluding helper CLI args like AdobeIPCBroker -launchedbyvulcan).
+        ps = subprocess.run(["ps", "-axo", "comm="], capture_output=True, text=True, check=True)
+        if any(re.search(r"/Adobe Photoshop[^/]*\.app/Contents/MacOS/Adobe Photoshop[^/]*$", line)
+               for line in ps.stdout.splitlines()):
             raise RuntimeError("quit Photoshop before installing; restart it after installation")
         if registration.read_bytes() != original:
             raise RuntimeError("Photoshop registration changed during installation; nothing was installed")

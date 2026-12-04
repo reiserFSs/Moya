@@ -160,14 +160,17 @@ fn first_below_layer_switches_draft_hq_source_and_matches_cold_reference() {
         let output = document.render(&inputs(&settings), &req);
         if mode == RenderMode::Draft {
             let entry = &document.layers[&1];
-            assert_eq!(entry.input_mode, Some(mode));
+            let LayerInputBinding::Below { mode: bound_mode, generation, .. } = entry.input else {
+                panic!("expected Below input binding, got {:?}", entry.input);
+            };
+            assert_eq!(bound_mode, mode);
             assert!(entry.stages.source_is_working);
             assert_eq!((entry.stages.source.width(), entry.stages.source.height()), document.geometry.working_size(mode));
             if let Some(previous) = previous {
-                assert_ne!(entry.input_generation, previous, "mode switch must rebuild Below source");
+                assert_ne!(generation, previous, "mode switch must rebuild Below source");
             }
-            previous = Some(entry.input_generation);
-            assert!(document.grids.iter().all(|grid| grid.input == 0 || grid.input == entry.input_generation));
+            previous = Some(generation);
+            assert!(document.grids.iter().all(|grid| grid.input == GridSource::Original || grid.input == GridSource::Below(generation)));
         } else {
             assert!(document.layers.is_empty());
             assert!(document.grids.is_empty());
@@ -208,7 +211,7 @@ fn original_layers_reuse_one_working_grid_arc() {
     document.render(&inputs(&settings), &request());
 
     assert_eq!(document.grids.len(), 1);
-    assert_eq!(document.grids[0].input, 0);
+    assert_eq!(document.grids[0].input, GridSource::Original);
     let working = document.layers[&1].stages.working.as_ref().unwrap().clone();
     for entry in document.layers.values() {
         assert!(Arc::ptr_eq(&working, entry.stages.working.as_ref().unwrap()));
@@ -228,9 +231,9 @@ fn removing_layer_drops_its_stages_and_stale_below_grid() {
     let mut settings = [layer(1), layer(2)];
     settings[1].input = LayerInput::Below;
     document.render(&inputs(&settings), &request());
-    let below_generation = document.layers[&2].input_generation;
-    assert_ne!(below_generation, 0);
-    assert!(document.grids.iter().any(|grid| grid.input == below_generation));
+    let below_input = document.layers[&2].input.grid_source();
+    assert!(matches!(below_input, GridSource::Below(_)));
+    assert!(document.grids.iter().any(|grid| grid.input == below_input));
     let below_working = Arc::downgrade(document.layers[&2].stages.working.as_ref().unwrap());
     let original = document.layers[&1].stages.working.as_ref().unwrap().clone();
     let a = generations(&document.layers[&1].stages);
@@ -240,7 +243,7 @@ fn removing_layer_drops_its_stages_and_stale_below_grid() {
     assert_eq!(document.layers.len(), 1);
     assert!(!document.layers.contains_key(&2));
     assert_eq!(document.grids.len(), 1);
-    assert!(document.grids.iter().all(|grid| grid.input == 0));
+    assert!(document.grids.iter().all(|grid| grid.input == GridSource::Original));
     assert!(below_working.upgrade().is_none(), "stale Below grid must not remain retained");
     assert!(Arc::ptr_eq(&original, &document.grids[0].working));
     assert_eq!(generations(&document.layers[&1].stages), a);
@@ -797,4 +800,33 @@ fn unchanged_layers_reuse_finished_results_after_stage_eviction() {
         }
         assert!(document.layers[&3].stages.extraction_cache.is_some(), "focus chain keeps its early stages");
     }
+}
+
+#[test]
+fn hq_glare_detail_below_layer_above_4000px_cap_renders_and_refines() {
+    let gpu = Arc::new(Gpu::new_blocking().expect("headless GPU"));
+    let pixels: Vec<f32> = (0..4001).flat_map(|x| {
+        let light = if x % 17 < 3 { 1. } else { 0.05 };
+        [light, light * 0.8, light * 0.5, 1.]
+    }).collect();
+    let mut document = Document::new(gpu.clone(), gpu.upload_rgba32f(4001, 1, &pixels), Depth::Eight);
+    let mut settings = [layer(1), layer(2)];
+    settings[0].params.glare_on = true;
+    settings[0].params.glare_detail = 0.4;
+    settings[0].params.glare_length = 0.1;
+    settings[1].input = LayerInput::Below;
+    let mut req = request();
+    req.mode = RenderMode::Hq;
+    let hq = document.render(&inputs(&settings), &req);
+    let composite = hq.composite.as_ref().unwrap();
+    assert_eq!((composite.width(), composite.height()), (4001, 1));
+    finish_refine(&mut document, &inputs(&settings), &req.view);
+    let (region_out, quality) = document.render_region(
+        &inputs(&settings), &req, ViewRegion { x: 0, y: 0, w: 4001, h: 1 }, 4001, 1, Depth::Eight,
+    );
+    assert_eq!(quality, RegionQuality::Exact);
+    assert_eq!(
+        gpu.download_rgba32f(composite).into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+        gpu.download_rgba32f(&region_out).into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+    );
 }

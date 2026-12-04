@@ -92,17 +92,121 @@ impl Default for ViewState {
     fn default() -> Self { Self { auto_update: true, xray: false, solo: false } }
 }
 
-/// Slider metadata for UI: (slot, label, min, max, default, step, decimals).
+/// Exhaustive identifier for every numeric slider in [`Params`].
+/// `#[repr(usize)]` indexes directly into `SLIDERS` in `O(1)` without heap allocation or linear scans,
+/// while [`Self::slot`] maps to the 47-slot legacy Oniric preset array index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(usize)]
+pub enum SliderId {
+    Threshold = 0,
+    DrCompression = 1,
+    MainOpacity = 2,
+    CoreOpacity = 3,
+    Radius = 4,
+    Exposure = 5,
+    Gamma = 6,
+    GlareLength = 7,
+    GlareOpacity = 8,
+    GlareRotation = 9,
+    GlareDetail = 10,
+    Hue = 11,
+    Saturation = 12,
+    SpectrumMix = 13,
+    SpectrumFrequency = 14,
+    SpectrumBlur = 15,
+    SpectrumSaturation = 16,
+    CaDistance = 17,
+    CaBlur = 18,
+    CaDirection = 19,
+    GlareSharpness = 20,
+    AspectRatio = 21,
+    CaIntensity = 22,
+    AspectRotation = 23,
+    RaysCenterX = 24,
+    RaysCenterY = 25,
+    RaysSpacing = 26,
+    RaysSamples = 27,
+    RaysFalloff = 28,
+    GlareGamma = 29,
+    GlowIterations = 30,
+}
+
+impl SliderId {
+    pub const ALL: [Self; 31] = [
+        Self::Threshold, Self::DrCompression, Self::MainOpacity, Self::CoreOpacity,
+        Self::Radius, Self::Exposure, Self::Gamma, Self::GlareLength, Self::GlareOpacity,
+        Self::GlareRotation, Self::GlareDetail, Self::Hue, Self::Saturation,
+        Self::SpectrumMix, Self::SpectrumFrequency, Self::SpectrumBlur, Self::SpectrumSaturation,
+        Self::CaDistance, Self::CaBlur, Self::CaDirection, Self::GlareSharpness,
+        Self::AspectRatio, Self::CaIntensity, Self::AspectRotation,
+        Self::RaysCenterX, Self::RaysCenterY, Self::RaysSpacing, Self::RaysSamples, Self::RaysFalloff,
+        Self::GlareGamma, Self::GlowIterations,
+    ];
+
+    /// Legacy 47-slot preset array index for serialization/deserialization.
+    pub const fn slot(self) -> usize {
+        match self {
+            Self::Threshold => 0,
+            Self::DrCompression => 1,
+            Self::MainOpacity => 2,
+            Self::CoreOpacity => 3,
+            Self::Radius => 4,
+            Self::Exposure => 5,
+            Self::Gamma => 6,
+            Self::GlareLength => 7,
+            Self::GlareOpacity => 8,
+            Self::GlareRotation => 9,
+            Self::GlareDetail => 10,
+            Self::Hue => 11,
+            Self::Saturation => 12,
+            Self::SpectrumMix => 13,
+            Self::SpectrumFrequency => 14,
+            Self::SpectrumBlur => 15,
+            Self::SpectrumSaturation => 16,
+            Self::CaDistance => 17,
+            Self::CaBlur => 28,
+            Self::CaDirection => 29,
+            Self::GlareSharpness => 31,
+            Self::AspectRatio => 32,
+            Self::CaIntensity => 35,
+            Self::AspectRotation => 36,
+            Self::RaysCenterX => 38,
+            Self::RaysCenterY => 39,
+            Self::RaysSpacing => 40,
+            Self::RaysSamples => 41,
+            Self::RaysFalloff => 42,
+            Self::GlareGamma => 45,
+            Self::GlowIterations => 46,
+        }
+    }
+}
+
+/// Slider metadata for UI: (id, label, min, max, default, step, decimals).
 #[derive(Clone, Copy, Debug)]
-pub struct SliderSpec { pub slot: usize, pub label: &'static str, pub min: f32, pub max: f32, pub default: f32, pub step: f32, pub decimals: u8, pub tooltip: &'static str }
+pub struct SliderSpec {
+    pub id: SliderId,
+    pub label: &'static str,
+    pub min: f32,
+    pub max: f32,
+    pub default: f32,
+    pub step: f32,
+    pub decimals: u8,
+    pub tooltip: &'static str,
+}
+
+impl SliderSpec {
+    pub const fn slot(&self) -> usize {
+        self.id.slot()
+    }
+}
 
 impl Params {
     /// 47 numeric slots in preset order, rounded to each slot's save precision.
     pub fn to_slots(&self) -> [f64; 47] {
         let mut slots = self.raw_slots();
         for spec in SLIDERS {
-            let value = &mut slots[spec.slot];
-            if spec.decimals == 0 || matches!(spec.slot, 15 | 17 | 31) {
+            let value = &mut slots[spec.slot()];
+            if spec.decimals == 0 || matches!(spec.id, SliderId::SpectrumBlur | SliderId::CaDistance | SliderId::GlareSharpness) {
                 *value = value.trunc();
             } else {
                 let scale = 10_f64.powi(spec.decimals as i32);
@@ -131,16 +235,95 @@ impl Params {
         params.sanitize();
         params
     }
-    /// All sliders, including the colorize-dependent hue/sat ranges and tonemap-dependent exposure min.
-    pub fn slider_specs(&self) -> Vec<SliderSpec> {
-        SLIDERS.map(|spec| self.current_slider(spec)).to_vec()
+    /// All sliders on the stack (zero heap allocation), including colorize/tonemap range switches.
+    pub fn slider_specs(&self) -> [SliderSpec; 31] {
+        SLIDERS.map(|spec| self.current_slider(spec))
+    }
+
+    /// `O(1)` stack lookup of a single slider's current metadata.
+    pub fn slider_spec(&self, id: SliderId) -> SliderSpec {
+        self.current_slider(SLIDERS[id as usize])
+    }
+
+    /// Exhaustive read access to a slider parameter (no out-of-bounds slot panics).
+    pub fn slider(&self, id: SliderId) -> f32 {
+        match id {
+            SliderId::Threshold => self.threshold,
+            SliderId::DrCompression => self.dr_compression,
+            SliderId::MainOpacity => self.main_opacity,
+            SliderId::CoreOpacity => self.core_opacity,
+            SliderId::Radius => self.radius,
+            SliderId::Exposure => self.exposure,
+            SliderId::Gamma => self.gamma,
+            SliderId::GlareLength => self.glare_length,
+            SliderId::GlareOpacity => self.glare_opacity,
+            SliderId::GlareRotation => self.glare_rotation,
+            SliderId::GlareDetail => self.glare_detail,
+            SliderId::Hue => self.hue,
+            SliderId::Saturation => self.saturation,
+            SliderId::SpectrumMix => self.spectrum_mix,
+            SliderId::SpectrumFrequency => self.spectrum_frequency,
+            SliderId::SpectrumBlur => self.spectrum_blur,
+            SliderId::SpectrumSaturation => self.spectrum_saturation,
+            SliderId::CaDistance => self.ca_distance,
+            SliderId::CaBlur => self.ca_blur,
+            SliderId::CaDirection => self.ca_direction,
+            SliderId::GlareSharpness => self.glare_sharpness,
+            SliderId::AspectRatio => self.aspect_ratio,
+            SliderId::CaIntensity => self.ca_intensity,
+            SliderId::AspectRotation => self.aspect_rotation,
+            SliderId::RaysCenterX => self.rays_center[0],
+            SliderId::RaysCenterY => self.rays_center[1],
+            SliderId::RaysSpacing => self.rays_spacing,
+            SliderId::RaysSamples => self.rays_samples,
+            SliderId::RaysFalloff => self.rays_falloff,
+            SliderId::GlareGamma => self.glare_gamma,
+            SliderId::GlowIterations => self.glow_iterations,
+        }
+    }
+
+    /// Exhaustive mutable access to a slider parameter (eliminates `unreachable!("non-slider slot")`).
+    pub fn slider_mut(&mut self, id: SliderId) -> &mut f32 {
+        match id {
+            SliderId::Threshold => &mut self.threshold,
+            SliderId::DrCompression => &mut self.dr_compression,
+            SliderId::MainOpacity => &mut self.main_opacity,
+            SliderId::CoreOpacity => &mut self.core_opacity,
+            SliderId::Radius => &mut self.radius,
+            SliderId::Exposure => &mut self.exposure,
+            SliderId::Gamma => &mut self.gamma,
+            SliderId::GlareLength => &mut self.glare_length,
+            SliderId::GlareOpacity => &mut self.glare_opacity,
+            SliderId::GlareRotation => &mut self.glare_rotation,
+            SliderId::GlareDetail => &mut self.glare_detail,
+            SliderId::Hue => &mut self.hue,
+            SliderId::Saturation => &mut self.saturation,
+            SliderId::SpectrumMix => &mut self.spectrum_mix,
+            SliderId::SpectrumFrequency => &mut self.spectrum_frequency,
+            SliderId::SpectrumBlur => &mut self.spectrum_blur,
+            SliderId::SpectrumSaturation => &mut self.spectrum_saturation,
+            SliderId::CaDistance => &mut self.ca_distance,
+            SliderId::CaBlur => &mut self.ca_blur,
+            SliderId::CaDirection => &mut self.ca_direction,
+            SliderId::GlareSharpness => &mut self.glare_sharpness,
+            SliderId::AspectRatio => &mut self.aspect_ratio,
+            SliderId::CaIntensity => &mut self.ca_intensity,
+            SliderId::AspectRotation => &mut self.aspect_rotation,
+            SliderId::RaysCenterX => &mut self.rays_center[0],
+            SliderId::RaysCenterY => &mut self.rays_center[1],
+            SliderId::RaysSpacing => &mut self.rays_spacing,
+            SliderId::RaysSamples => &mut self.rays_samples,
+            SliderId::RaysFalloff => &mut self.rays_falloff,
+            SliderId::GlareGamma => &mut self.glare_gamma,
+            SliderId::GlowIterations => &mut self.glow_iterations,
+        }
     }
 
     fn current_slider(&self, mut spec: SliderSpec) -> SliderSpec {
-        match spec.slot {
-            5 if self.tonemap => spec.min = 0.,
-            11 if self.colorize => { spec.min = 0.; spec.max = 360.; }
-            12 if self.colorize => { spec.min = 0.; spec.default = 100.; }
+        match spec.id {
+            SliderId::Exposure if self.tonemap => spec.min = 0.,
+            SliderId::Hue if self.colorize => { spec.min = 0.; spec.max = 360.; }
+            SliderId::Saturation if self.colorize => { spec.min = 0.; spec.default = 100.; }
             _ => {}
         }
         spec
@@ -149,7 +332,7 @@ impl Params {
     pub fn sanitize(&mut self) {
         let mut slots = self.raw_slots();
         for spec in SLIDERS.map(|spec| self.current_slider(spec)) {
-            let value = &mut slots[spec.slot];
+            let value = &mut slots[spec.slot()];
             *value = if value.is_finite() {
                 value.clamp(spec.min as f64, spec.max as f64)
             } else { spec.default as f64 };
@@ -283,42 +466,42 @@ impl DocGeometry {
     }
 }
 
-const fn slider(slot: usize, label: &'static str, min: f32, max: f32, default: f32, step: f32, decimals: u8, tooltip: &'static str) -> SliderSpec {
-    SliderSpec { slot, label, min, max, default, step, decimals, tooltip }
+const fn slider(id: SliderId, label: &'static str, min: f32, max: f32, default: f32, step: f32, decimals: u8, tooltip: &'static str) -> SliderSpec {
+    SliderSpec { id, label, min, max, default, step, decimals, tooltip }
 }
 
 const SLIDERS: [SliderSpec; 31] = [
-    slider(0, "Threshold", 0.01, 2., 0.15, 0.01, 2, "Choose which highlights emit glow."),
-    slider(1, "DR compression", 1., 254., 30., 1., 0, "Brightens the extracted highlights before they glow: higher values make more of the image count as bright light."),
-    slider(2, "Main opacity", 1., 100., 100., 1., 0, "Set overall glow strength."),
-    slider(3, "Core opacity", 1., 100., 100., 1., 0, "Strength of the small, tight glow right around each light; lower it for a softer, hazier look."),
-    slider(4, "Radius", 1., 1000., 1000., 1., 0, "Set glow spread in preview pixels."),
-    slider(5, "Exposure", -10., 10., 1., 0.01, 2, "Brighten or darken the glow."),
-    slider(6, "Gamma", 0.01, 2.2, 1.3, 0.01, 2, "Shape the glow's tonal response."),
-    slider(7, "Glare length", 0.01, 3., 1.5, 0.01, 2, "Extend glare streaks."),
-    slider(8, "Glare opacity", 1., 100., 100., 1., 0, "Set glare strength."),
-    slider(9, "Glare rotation", -90., 90., 0., 1., 0, "Turn the glare streaks."),
-    slider(10, "Glare detail", 0., 100., 0., 1., 0, "Break glare into finer streaks."),
-    slider(11, "Hue", -180., 180., 0., 1., 0, "Shift hue or choose a colorized hue."),
-    slider(12, "Saturation", -100., 100., 0., 1., 0, "Adjust glow color strength."),
-    slider(13, "Spectrum mix", 0., 100., 0., 1., 0, "Mix a colored spectrum into glare."),
-    slider(14, "Spectrum frequency", 1., 10., 4., 1., 0, "Set spectrum band spacing."),
-    slider(15, "Spectrum blur", 0., 10., 4., 0.1, 1, "Soften spectrum bands."),
-    slider(16, "Spectrum saturation", 0., 100., 100., 1., 0, "Set spectrum color strength."),
-    slider(17, "CA distance", 0., 200., 2., 0.01, 2, "Separate chromatic channels."),
-    slider(28, "CA blur", 0., 100., 0., 1., 0, "Blur separated channels."),
-    slider(29, "CA direction", -180., 180., 45., 1., 0, "Choose the channel offset direction."),
-    slider(31, "Glare sharpness", 0., 10., 0., 0.1, 1, "Sharpen glare edges."),
-    slider(32, "Aspect ratio", 1., 2., 1., 0.01, 2, "Stretch glow along one axis."),
-    slider(35, "CA intensity", -100., 100., 0., 0.5, 1, "Adjust separated-channel contrast."),
-    slider(36, "Aspect rotation", -90., 90., 0., 1., 0, "Turn the stretched glow."),
-    slider(38, "Rays center X", -1., 1., 0.5, 0.01, 2, "Move the ray origin horizontally."),
-    slider(39, "Rays center Y", -1., 1., 0.5, 0.01, 2, "Move the ray origin vertically."),
-    slider(40, "Rays spacing", 0.01, 100., 5., 0.01, 2, "Set spacing between ray samples."),
-    slider(41, "Rays samples", 1., 100., 20., 1., 0, "Set how many ray samples accumulate."),
-    slider(42, "Rays falloff", 0.01, 1., 0.5, 0.01, 2, "Fade successive ray samples."),
-    slider(45, "Glare gamma", 0.01, 9., 1., 0.01, 2, "Shape glare brightness."),
-    slider(46, "Glow iterations", 1., 11., 11., 1., 0, "How many glow sizes are stacked, from tight to wide; fewer give a tighter glow and a faster render."),
+    slider(SliderId::Threshold, "Threshold", 0.01, 2., 0.15, 0.01, 2, "Choose which highlights emit glow."),
+    slider(SliderId::DrCompression, "DR compression", 1., 254., 30., 1., 0, "Brightens the extracted highlights before they glow: higher values make more of the image count as bright light."),
+    slider(SliderId::MainOpacity, "Main opacity", 1., 100., 100., 1., 0, "Set overall glow strength."),
+    slider(SliderId::CoreOpacity, "Core opacity", 1., 100., 100., 1., 0, "Strength of the small, tight glow right around each light; lower it for a softer, hazier look."),
+    slider(SliderId::Radius, "Radius", 1., 1000., 1000., 1., 0, "Set glow spread in preview pixels."),
+    slider(SliderId::Exposure, "Exposure", -10., 10., 1., 0.01, 2, "Brighten or darken the glow."),
+    slider(SliderId::Gamma, "Gamma", 0.01, 2.2, 1.3, 0.01, 2, "Shape the glow's tonal response."),
+    slider(SliderId::GlareLength, "Glare length", 0.01, 3., 1.5, 0.01, 2, "Extend glare streaks."),
+    slider(SliderId::GlareOpacity, "Glare opacity", 1., 100., 100., 1., 0, "Set glare strength."),
+    slider(SliderId::GlareRotation, "Glare rotation", -90., 90., 0., 1., 0, "Turn the glare streaks."),
+    slider(SliderId::GlareDetail, "Glare detail", 0., 100., 0., 1., 0, "Break glare into finer streaks."),
+    slider(SliderId::Hue, "Hue", -180., 180., 0., 1., 0, "Shift hue or choose a colorized hue."),
+    slider(SliderId::Saturation, "Saturation", -100., 100., 0., 1., 0, "Adjust glow color strength."),
+    slider(SliderId::SpectrumMix, "Spectrum mix", 0., 100., 0., 1., 0, "Mix a colored spectrum into glare."),
+    slider(SliderId::SpectrumFrequency, "Spectrum frequency", 1., 10., 4., 1., 0, "Set spectrum band spacing."),
+    slider(SliderId::SpectrumBlur, "Spectrum blur", 0., 10., 4., 0.1, 1, "Soften spectrum bands."),
+    slider(SliderId::SpectrumSaturation, "Spectrum saturation", 0., 100., 100., 1., 0, "Set spectrum color strength."),
+    slider(SliderId::CaDistance, "CA distance", 0., 200., 2., 0.01, 2, "Separate chromatic channels."),
+    slider(SliderId::CaBlur, "CA blur", 0., 100., 0., 1., 0, "Blur separated channels."),
+    slider(SliderId::CaDirection, "CA direction", -180., 180., 45., 1., 0, "Choose the channel offset direction."),
+    slider(SliderId::GlareSharpness, "Glare sharpness", 0., 10., 0., 0.1, 1, "Sharpen glare edges."),
+    slider(SliderId::AspectRatio, "Aspect ratio", 1., 2., 1., 0.01, 2, "Stretch glow along one axis."),
+    slider(SliderId::CaIntensity, "CA intensity", -100., 100., 0., 0.5, 1, "Adjust separated-channel contrast."),
+    slider(SliderId::AspectRotation, "Aspect rotation", -90., 90., 0., 1., 0, "Turn the stretched glow."),
+    slider(SliderId::RaysCenterX, "Rays center X", -1., 1., 0.5, 0.01, 2, "Move the ray origin horizontally."),
+    slider(SliderId::RaysCenterY, "Rays center Y", -1., 1., 0.5, 0.01, 2, "Move the ray origin vertically."),
+    slider(SliderId::RaysSpacing, "Rays spacing", 0.01, 100., 5., 0.01, 2, "Set spacing between ray samples."),
+    slider(SliderId::RaysSamples, "Rays samples", 1., 100., 20., 1., 0, "Set how many ray samples accumulate."),
+    slider(SliderId::RaysFalloff, "Rays falloff", 0.01, 1., 0.5, 0.01, 2, "Fade successive ray samples."),
+    slider(SliderId::GlareGamma, "Glare gamma", 0.01, 9., 1., 0.01, 2, "Shape glare brightness."),
+    slider(SliderId::GlowIterations, "Glow iterations", 1., 11., 11., 1., 0, "How many glow sizes are stacked, from tight to wide; fewer give a tighter glow and a faster render."),
 ];
 
 #[cfg(test)]
@@ -337,6 +520,10 @@ mod tests {
         let s = p.to_slots();
         assert_eq!((s[15], s[17], s[31]), (4., 2., 9.));
         assert_eq!((s[35], s[5]), (-1.3, -1.24));
+        for (idx, id) in SliderId::ALL.into_iter().enumerate() {
+            assert_eq!(id as usize, idx);
+            assert_eq!(SLIDERS[idx].id, id);
+        }
     }
 
     #[test]

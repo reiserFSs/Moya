@@ -87,7 +87,8 @@ pub fn save(path: &Path, p: &Project) -> Result<()> {
 
 /// Relative source references are resolved against the project folder, never the process cwd.
 pub fn load(path: &Path) -> Result<Project> {
-    let mut p = read_archive(File::open(path).with_context(|| format!("opening {}", path.display()))?)?;
+    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut p = read_archive(std::io::BufReader::new(file))?;
     if let SourceRef::Path(source) = &mut p.source {
         if source.is_relative() {
             let absolute = std::path::absolute(path)?;
@@ -118,18 +119,35 @@ fn write_archive<W: Write + Seek>(writer: W, p: &Project) -> Result<W> {
     };
     let json = serde_json::to_vec(&manifest)?;
     ensure!(json.len() as u64 <= MAX_JSON, "project JSON exceeds size limit");
+    let encoded_masks: Vec<(u64, Vec<u8>)> = std::thread::scope(|scope| {
+        let jobs: Vec<_> = p.layers.iter().filter_map(|layer| {
+            let mask = layer.mask.as_ref()?;
+            let id = layer.settings.id;
+            Some(scope.spawn(move || -> Result<(u64, Vec<u8>)> {
+                let mut png_bytes = Vec::new();
+                image::codecs::png::PngEncoder::new_with_quality(
+                    &mut png_bytes,
+                    image::codecs::png::CompressionType::Default,
+                    image::codecs::png::FilterType::Sub,
+                ).write_image(bytemuck::cast_slice(&mask.data), mask.width, mask.height, image::ExtendedColorType::L16)?;
+                Ok((id, png_bytes))
+            }))
+        }).collect();
+        jobs.into_iter().map(|job| job.join().expect("mask PNG encoder panicked")).collect::<Result<Vec<_>>>()
+    })?;
     let mut zip = ZipWriter::new(writer);
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    // Mask PNGs and embedded images are already compressed; level 1 preserves the Deflated
+    // entry contract without burning single-threaded CPU re-deflating compressed streams.
+    let fast_deflate = options.compression_level(Some(1));
     zip.start_file("project.json", options)?;
     zip.write_all(&json)?;
-    for layer in &p.layers {
-        if let Some(mask) = &layer.mask {
-            zip.start_file(format!("masks/{}.png", layer.settings.id), options)?;
-            image::codecs::png::PngEncoder::new(&mut zip).write_image(bytemuck::cast_slice(&mask.data), mask.width, mask.height, image::ExtendedColorType::L16)?;
-        }
+    for (id, png_bytes) in encoded_masks {
+        zip.start_file(format!("masks/{id}.png"), fast_deflate)?;
+        zip.write_all(&png_bytes)?;
     }
     if let SourceRef::Embedded { file_name, bytes } = &p.source {
-        zip.start_file(format!("source/{file_name}"), options)?;
+        zip.start_file(format!("source/{file_name}"), fast_deflate)?;
         zip.write_all(bytes)?;
     }
     Ok(zip.finish()?)
@@ -167,28 +185,41 @@ fn read_archive<R: Read + Seek>(reader: R) -> Result<Project> {
             SourceRef::Embedded { file_name, bytes }
         }
     };
-    let mut layers = Vec::with_capacity(manifest.layers.len());
+    let mut pending_layers = Vec::with_capacity(manifest.layers.len());
     let mut decoded = 0u64;
     for mut layer in manifest.layers {
-        let mask = if let Some(name) = layer.mask {
+        let pending_mask = if let Some(name) = layer.mask {
             ensure!(name == format!("masks/{}.png", layer.settings.id), "invalid layer mask entry");
             let bytes = read_entry(&mut zip, &name, MAX_BYTES)?;
-            let mut decoder = image::codecs::png::PngDecoder::new(Cursor::new(bytes))?;
+            let decoder = image::codecs::png::PngDecoder::new(Cursor::new(&bytes))?;
             let (width, height) = decoder.dimensions();
             decoded = decoded.checked_add(mask_size(width, height)?).context("decoded mask size overflow")?;
             ensure!(decoded <= MAX_MASK_BYTES, "layer masks need {} MiB, over the {} MiB project limit", decoded >> 20, MAX_MASK_BYTES >> 20);
             ensure!(decoder.color_type() == image::ColorType::L16, "project mask must be a 16-bit grayscale PNG");
-            let mut limits = image::Limits::default();
-            limits.max_image_width = Some(MAX_SIDE);
-            limits.max_image_height = Some(MAX_SIDE);
-            limits.max_alloc = Some(MAX_BYTES);
-            decoder.set_limits(limits)?;
-            let data = image::DynamicImage::from_decoder(decoder)?.into_luma16().into_raw();
-            Some(MaskData { width, height, data, enabled: layer.mask_enabled })
+            Some((width, height, layer.mask_enabled, bytes))
         } else { None };
         layer.settings.sanitize();
-        layers.push(ProjectLayer { settings: layer.settings, mask });
+        pending_layers.push((layer.settings, pending_mask));
     }
+    let layers = std::thread::scope(|scope| {
+        let jobs: Vec<_> = pending_layers.into_iter().map(|(settings, pending_mask)| {
+            scope.spawn(move || -> Result<ProjectLayer> {
+                let mask = if let Some((width, height, enabled, bytes)) = pending_mask {
+                    let mut decoder = image::codecs::png::PngDecoder::new(Cursor::new(bytes))?;
+                    let mut limits = image::Limits::default();
+                    limits.max_image_width = Some(MAX_SIDE);
+                    limits.max_image_height = Some(MAX_SIDE);
+                    limits.max_alloc = Some(MAX_BYTES);
+                    decoder.set_limits(limits)?;
+                    let mut data = vec![0u16; width as usize * height as usize];
+                    decoder.read_image(bytemuck::cast_slice_mut(&mut data))?;
+                    Some(MaskData { width, height, data, enabled })
+                } else { None };
+                Ok(ProjectLayer { settings, mask })
+            })
+        }).collect();
+        jobs.into_iter().map(|job| job.join().expect("mask PNG decoder panicked")).collect::<Result<Vec<_>>>()
+    })?;
     let p = Project { version: manifest.version, source, layers, selected: manifest.selected };
     validate(&p)?;
     Ok(p)

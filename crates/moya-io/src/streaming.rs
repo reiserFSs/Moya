@@ -64,8 +64,8 @@ fn tiff_bands<W: Write + Seek, K: tiff::encoder::TiffKind>(encoder: &mut tiff::e
             if let Some(icc) = icc { image.encoder().write_tag(tiff::tags::Tag::IccProfile, icc)?; }
             let row_samples = width as usize * 4;
             let strip_rows = image.next_strip_sample_count() as usize / row_samples;
-            // Keep the on-disk strips identical while amortizing GPU readback
-            // submission/map overhead across several small strips.
+            // Keep the on-disk strips identical while keeping the staging band
+            // resident in L2 cache across GPU readback and strip quantization.
             let band_rows = strip_rows * (64 / strip_rows).max(1);
             let mut band = vec![0.0; band_rows * row_samples];
             let mut converted = Vec::new();
@@ -88,8 +88,10 @@ fn tiff_bands<W: Write + Seek, K: tiff::encoder::TiffKind>(encoder: &mut tiff::e
     macro_rules! integer {
         ($color:ty, $ty:ty, $scale:expr) => {
             strips!($color, |image: &mut tiff::encoder::ImageEncoder<'_, W, $color, K>, band: &[f32], converted: &mut Vec<$ty>| -> Result<()> {
-                converted.clear();
-                converted.extend(band.iter().map(|v| (v.clamp(0.0, 1.0) * $scale).round() as $ty));
+                converted.resize(band.len(), 0);
+                for (dst, &v) in converted.iter_mut().zip(band) {
+                    *dst = (v.clamp(0.0, 1.0) * $scale).round() as $ty;
+                }
                 image.write_strip(converted)?;
                 Ok(())
             });

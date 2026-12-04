@@ -1,7 +1,7 @@
 use std::{
     collections::VecDeque,
     ffi::OsString,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
     time::Instant,
 };
@@ -11,7 +11,7 @@ use moya_core::{DocGeometry, LayerSettings, Params, RenderMode, presets::parse_p
 use moya_gpu::{Depth, Gpu};
 use moya_io::{Picture, SampleDepth};
 use moya_pipeline::{Document, LayerInputs, RenderRequest, ViewFlags};
-use moya_project::{MaskData, ProjectLayer, SourceRef};
+use moya_project::{ProjectLayer, SourceRef};
 
 const HELP: &str = "\
 Usage:
@@ -33,24 +33,35 @@ rendering and synchronized GPU readback, but excludes file I/O and GPU setup.
 Use -- before positional paths that start with '-'.";
 
 #[derive(Debug, PartialEq, Eq)]
-enum Command {
+enum RawCommand {
     Render,
     Bench,
 }
 
-#[derive(Debug)]
-struct Options {
-    command: Command,
-    input: PathBuf,
-    output: Option<PathBuf>,
-    preset: Option<PathBuf>,
-    index: Option<usize>,
-    params: Option<PathBuf>,
-    hq: bool,
-    glow_only: bool,
-    depth: Option<SampleDepth>,
-    iters: usize,
-    interactive: bool,
+#[derive(Debug, PartialEq, Eq)]
+enum LookSource {
+    Default,
+    Params(PathBuf),
+    Preset { path: PathBuf, index: usize },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum InputSpec {
+    Project(PathBuf),
+    Image { path: PathBuf, look: LookSource },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CommandSpec {
+    Render { output: PathBuf, glow_only: bool, depth: Option<SampleDepth> },
+    Bench { iters: std::num::NonZeroUsize, interactive: bool },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CliJob {
+    input: InputSpec,
+    mode: RenderMode,
+    command: CommandSpec,
 }
 
 fn value(args: &mut VecDeque<OsString>, flag: &str) -> Result<OsString> {
@@ -62,15 +73,15 @@ fn number(value: OsString, flag: &str) -> Result<usize> {
         .with_context(|| format!("{flag} requires a nonnegative integer"))
 }
 
-fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>> {
+fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<CliJob>> {
     let mut args: VecDeque<_> = args.into_iter().collect();
     let Some(command) = args.pop_front() else {
         bail!("{HELP}");
     };
     let command = match command.to_str() {
         Some("-h" | "--help") => return Ok(None),
-        Some("render") => Command::Render,
-        Some("bench") => Command::Bench,
+        Some("render") => RawCommand::Render,
+        Some("bench") => RawCommand::Bench,
         _ => bail!("expected 'render' or 'bench'; use --help for usage"),
     };
     let mut paths = Vec::new();
@@ -80,7 +91,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options
     let mut hq = false;
     let mut glow_only = false;
     let mut depth = None;
-    let mut iters = None;
+    let mut iters: Option<std::num::NonZeroUsize> = None;
     let mut interactive = false;
     while let Some(arg) = args.pop_front() {
         match arg.to_str() {
@@ -116,66 +127,69 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options
             Some("--iters") => {
                 ensure!(iters.is_none(), "--iters may only be supplied once");
                 let n = number(value(&mut args, "--iters")?, "--iters")?;
-                ensure!(n > 0, "--iters must be greater than zero");
-                iters = Some(n);
+                iters = Some(std::num::NonZeroUsize::new(n).context("--iters must be greater than zero")?);
             }
             Some(s) if s.starts_with('-') => bail!("unknown option {s}; use --help for usage"),
             _ => paths.push(PathBuf::from(arg)),
         }
     }
-    match command {
-        Command::Render => {
-            ensure!(paths.len() == 2, "render requires exactly <in> and <out>");
+    let mut path_iter = paths.into_iter();
+    let (input_path, command) = match command {
+        RawCommand::Render => {
+            ensure!(path_iter.len() == 2, "render requires exactly <in> and <out>");
             ensure!(iters.is_none(), "--iters is only valid with bench");
             ensure!(!interactive, "--interactive is only valid with bench");
+            let input_path = path_iter.next().unwrap();
+            let output = path_iter.next().unwrap();
+            (input_path, CommandSpec::Render { output, glow_only, depth })
         }
-        Command::Bench => {
-            ensure!(paths.len() == 1, "bench requires exactly <in>");
+        RawCommand::Bench => {
+            ensure!(path_iter.len() == 1, "bench requires exactly <in>");
             ensure!(
                 depth.is_none() && !glow_only,
                 "--depth and --glow-only are only valid with render"
             );
+            let input_path = path_iter.next().unwrap();
+            let default_iters = std::num::NonZeroUsize::new(9).unwrap();
+            (input_path, CommandSpec::Bench { iters: iters.unwrap_or(default_iters), interactive })
         }
-    }
-    ensure!(preset.is_some() == index.is_some(), "--preset and --index must be supplied together");
-    ensure!(params.is_none() || preset.is_none(), "--params and --preset are mutually exclusive");
-    if paths[0].extension().is_some_and(|ext| ext.eq_ignore_ascii_case("moya")) {
-        ensure!(params.is_none() && preset.is_none(), "project inputs use saved layer parameters; --params and --preset are not supported");
-    }
-    let mut paths = paths.into_iter();
-    Ok(Some(Options {
-        command,
-        input: paths.next().expect("validated input path"),
-        output: paths.next(),
-        preset,
-        index,
-        params,
-        hq,
-        glow_only,
-        depth,
-        iters: iters.unwrap_or(9),
-        interactive,
-    }))
+    };
+    let look = match (params, preset, index) {
+        (None, None, None) => LookSource::Default,
+        (Some(path), None, None) => LookSource::Params(path),
+        (None, Some(path), Some(index)) => LookSource::Preset { path, index },
+        (_, Some(_), None) | (_, None, Some(_)) => bail!("--preset and --index must be supplied together"),
+        (Some(_), Some(_), _) => bail!("--params and --preset are mutually exclusive"),
+    };
+    let input = if input_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("moya")) {
+        ensure!(look == LookSource::Default, "project inputs use saved layer parameters; --params and --preset are not supported");
+        InputSpec::Project(input_path)
+    } else {
+        InputSpec::Image { path: input_path, look }
+    };
+    let mode = if hq { RenderMode::Hq } else { RenderMode::Draft };
+    Ok(Some(CliJob { input, mode, command }))
 }
 
-fn load_params(options: &Options) -> Result<Params> {
-    let mut params = if let Some(path) = &options.params {
-        let file = std::fs::File::open(path)
-            .with_context(|| format!("opening parameters {}", path.display()))?;
-        serde_json::from_reader(file)
-            .with_context(|| format!("parsing parameters {}", path.display()))?
-    } else if let Some(path) = &options.preset {
-        let json = std::fs::read_to_string(path)
-            .with_context(|| format!("reading presets {}", path.display()))?;
-        let presets = parse_presets(&json)
-            .with_context(|| format!("parsing presets {}", path.display()))?;
-        let index = options.index.expect("validated preset index");
-        let count = presets.len();
-        presets.into_iter().nth(index)
-            .with_context(|| format!("preset index {index} out of range ({count} presets)"))?
-            .params
-    } else {
-        Params::default()
+fn load_params(look: &LookSource) -> Result<Params> {
+    let mut params = match look {
+        LookSource::Default => Params::default(),
+        LookSource::Params(path) => {
+            let file = std::fs::File::open(path)
+                .with_context(|| format!("opening parameters {}", path.display()))?;
+            serde_json::from_reader(file)
+                .with_context(|| format!("parsing parameters {}", path.display()))?
+        }
+        LookSource::Preset { path, index } => {
+            let json = std::fs::read_to_string(path)
+                .with_context(|| format!("reading presets {}", path.display()))?;
+            let presets = parse_presets(&json)
+                .with_context(|| format!("parsing presets {}", path.display()))?;
+            let count = presets.len();
+            presets.into_iter().nth(*index)
+                .with_context(|| format!("preset index {index} out of range ({count} presets)"))?
+                .params
+        }
     };
     params.sanitize();
     Ok(params)
@@ -185,30 +199,33 @@ fn load_source(source: &SourceRef) -> Result<Picture> {
     match source {
         SourceRef::Path(path) => moya_io::load(path)
             .with_context(|| format!("loading project source {}", path.display())),
-        SourceRef::Embedded { file_name, bytes } => {
-            use std::io::Write;
-            let extension = Path::new(file_name).extension().and_then(|s| s.to_str())
-                .context("embedded source has no file extension")?;
-            let mut file = tempfile::Builder::new().suffix(&format!(".{extension}")).tempfile()?;
-            file.write_all(bytes).context("writing embedded source for decoding")?;
-            moya_io::load(file.path())
-                .with_context(|| format!("decoding embedded source {file_name}"))
-        }
+        SourceRef::Embedded { file_name, bytes } => moya_io::load_bytes(file_name, bytes)
+            .with_context(|| format!("decoding embedded source {file_name}")),
     }
 }
 
-fn load_input(options: &Options) -> Result<(Picture, Vec<ProjectLayer>, Option<u64>, bool)> {
-    if options.input.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("moya")) {
-        let project = moya_project::load(&options.input)
-            .with_context(|| format!("loading project {}", options.input.display()))?;
-        let source = load_source(&project.source)?;
-        Ok((source, project.layers, project.selected, true))
-    } else {
-        let settings = LayerSettings { params: load_params(options)?, ..LayerSettings::default() };
-        let selected = Some(settings.id);
-        let source = moya_io::load(&options.input)
-            .with_context(|| format!("loading {}", options.input.display()))?;
-        Ok((source, vec![ProjectLayer { settings, mask: None }], selected, false))
+struct LoadedInput {
+    source: Picture,
+    layers: Vec<ProjectLayer>,
+    selected: Option<u64>,
+    is_project: bool,
+}
+
+fn load_input(input: &InputSpec) -> Result<LoadedInput> {
+    match input {
+        InputSpec::Project(path) => {
+            let project = moya_project::load(path)
+                .with_context(|| format!("loading project {}", path.display()))?;
+            let source = load_source(&project.source)?;
+            Ok(LoadedInput { source, layers: project.layers, selected: project.selected, is_project: true })
+        }
+        InputSpec::Image { path, look } => {
+            let settings = LayerSettings { params: load_params(look)?, ..LayerSettings::default() };
+            let selected = Some(settings.id);
+            let source = moya_io::load(path)
+                .with_context(|| format!("loading {}", path.display()))?;
+            Ok(LoadedInput { source, layers: vec![ProjectLayer { settings, mask: None }], selected, is_project: false })
+        }
     }
 }
 
@@ -238,14 +255,14 @@ fn interactive_variants(base: &Params) -> [(&'static str, Params); 5] {
     })
 }
 
-fn run(options: Options) -> Result<()> {
-    let (source, layers, selected, is_project) = load_input(&options)?;
+fn run(job: CliJob) -> Result<()> {
+    let LoadedInput { mut source, layers, selected, is_project } = load_input(&job.input)?;
     let host_depth = match source.depth {
         SampleDepth::U8 => Depth::Eight,
         SampleDepth::U16 => Depth::Sixteen,
         SampleDepth::F32 => Depth::Float,
     };
-    let mode = if options.hq { RenderMode::Hq } else { RenderMode::Draft };
+    let mode = job.mode;
     let view = ViewFlags {
         xray: false,
         solo: false,
@@ -259,7 +276,7 @@ fn run(options: Options) -> Result<()> {
     let image = gpu.upload_rgba32f(source.width, source.height, &source.rgba);
     let (draft_w, draft_h) = DocGeometry { orig_w: source.width, orig_h: source.height }.working_size(RenderMode::Draft);
     let idle_budget = u64::from(draft_w) * u64::from(draft_h) * 16 * 3;
-    drop(source.rgba);
+    source.rgba = Vec::new();
     let mut document = Document::new(Arc::clone(&gpu), image, host_depth);
     let masks = layers.iter().map(|layer| {
         layer.mask.as_ref().filter(|mask| mask.enabled).map(|mask| {
@@ -271,27 +288,27 @@ fn run(options: Options) -> Result<()> {
     let inputs: Vec<_> = layers.iter().zip(&masks).map(|(layer, mask)| LayerInputs {
         settings: &layer.settings, mask: mask.as_ref(), mask_generation: 0,
     }).collect();
-    let request = RenderRequest {
-        mode,
-        view,
-        selected,
-        solo_layer: None,
-        want_composite: !options.glow_only,
-        want_glow_composite: options.command == Command::Render && options.glow_only && is_project,
-        want_layer_glows: options.command == Command::Render && options.glow_only && !is_project,
-        want_xray: false,
-    };
-    match options.command {
-        Command::Render => {
+    match job.command {
+        CommandSpec::Render { ref output, glow_only, depth } => {
+            let request = RenderRequest {
+                mode,
+                view,
+                selected,
+                solo_layer: None,
+                want_composite: !glow_only,
+                want_glow_composite: glow_only && is_project,
+                want_layer_glows: glow_only && !is_project,
+                want_xray: false,
+            };
             let rendered = document.render(&inputs, &request);
-            let image = if options.glow_only {
+            let image = if glow_only {
                 if is_project { rendered.glow_composite.expect("requested glow composite") }
                 else { rendered.layer_glows.into_iter().next().expect("requested layer glow").1 }
             } else {
                 rendered.composite.expect("requested composite")
             };
-            let output_depth = options.depth.unwrap_or(source.depth);
-            let from = if !options.glow_only && view.host_is_float && !view.solo {
+            let output_depth = depth.unwrap_or(source.depth);
+            let from = if !glow_only && view.host_is_float && !view.solo {
                 Depth::Float
             } else {
                 Depth::Eight
@@ -303,21 +320,31 @@ fn run(options: Options) -> Result<()> {
             };
             let image = if from == to { image } else { gpu.convert_depth(&image, from, to) };
             gpu.trim_idle(idle_budget);
-            let path = options.output.as_ref().expect("validated output path");
-            moya_io::save_streaming(path, image.width(), image.height(), output_depth, source.icc_profile.as_deref(),
+            moya_io::save_streaming(output, image.width(), image.height(), output_depth, source.icc_profile.as_deref(),
                 |y, rows, out| gpu.download_row_range(&image, y, rows, out))
-                .with_context(|| format!("saving {}", path.display()))?;
+                .with_context(|| format!("saving {}", output.display()))?;
             drop(image);
             gpu.trim_idle(idle_budget);
         }
-        Command::Bench => {
+        CommandSpec::Bench { iters, interactive } => {
+            let iters = iters.get();
+            let request = RenderRequest {
+                mode,
+                view,
+                selected,
+                solo_layer: None,
+                want_composite: true,
+                want_glow_composite: false,
+                want_layer_glows: false,
+                want_xray: false,
+            };
             let mut times = Vec::new();
-            times.try_reserve_exact(options.iters).context("allocating benchmark timings")?;
+            times.try_reserve_exact(iters).context("allocating benchmark timings")?;
             // Readback submits pending commands and waits for completion, including setup.
             let warmup = document.render(&inputs, &request);
             drop(gpu.download_rgba32f(warmup.composite.as_ref().expect("requested composite")));
             drop(warmup);
-            for i in 0..options.iters {
+            for i in 0..iters {
                 let start = Instant::now();
                 document.clear_stage_caches();
                 let output = document.render(&inputs, &request);
@@ -329,14 +356,14 @@ fn run(options: Options) -> Result<()> {
             }
             let ms = median(&mut times);
             println!("median: {ms:.3} ms ({} cold renders)", times.len());
-            if options.interactive {
+            if interactive {
                 let selected_index = layers.iter().position(|layer| Some(layer.settings.id) == selected)
                     .context("--interactive requires a selected project layer")?;
                 let layer = &layers[selected_index].settings;
                 println!("interactive single-field edits ({mode:?}; supplied parameters are the base):");
                 println!("CA/glare edits retain the base enable flags; enable those effects in --params.");
                 let mut cold_controls = Vec::new();
-                cold_controls.try_reserve_exact(options.iters)
+                cold_controls.try_reserve_exact(iters)
                     .context("allocating cold control timings")?;
                 for (name, changed) in interactive_variants(&layer.params) {
                     let changed_layer = LayerSettings { params: changed, ..layer.clone() };
@@ -346,7 +373,7 @@ fn run(options: Options) -> Result<()> {
                     }).collect();
                     times.clear();
                     cold_controls.clear();
-                    for _ in 0..options.iters {
+                    for _ in 0..iters {
                         // Restore the base every time: repeating the changed value
                         // would benchmark a cache hit rather than invalidation.
                         let prime = document.render(&inputs, &request);
@@ -403,6 +430,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use moya_project::MaskData;
 
     #[test]
     fn project_loading_preserves_layers_selection_and_decodes_embedded_source() -> Result<()> {
@@ -427,10 +455,10 @@ mod tests {
         for embedded in [true, false] {
             if !embedded { project.source = SourceRef::Path(PathBuf::from("source.png")); }
             moya_project::save(&project_path, &project)?;
-            let options = parse_args([
+            let job = parse_args([
                 OsString::from("render"), project_path.clone().into_os_string(), OsString::from("out.tif"),
             ])?.unwrap();
-            let (picture, loaded_layers, selected, is_project) = load_input(&options)?;
+            let LoadedInput { source: picture, layers: loaded_layers, selected, is_project } = load_input(&job.input)?;
             assert!(is_project);
             assert_eq!((picture.width, picture.height, picture.depth), (2, 1, SampleDepth::U16));
             assert_eq!(loaded_layers, layers);
@@ -444,9 +472,12 @@ mod tests {
         let parse = |args: &[&str]| parse_args(args.iter().map(OsString::from));
         let render = parse(&["render", "layers.moya", "out.tif", "--hq", "--glow-only", "--depth", "16"])
             .unwrap().unwrap();
-        assert!(render.hq && render.glow_only);
-        assert_eq!(render.depth, Some(SampleDepth::U16));
-        assert_eq!(parse(&["bench", "layers.MOYA"]).unwrap().unwrap().command, Command::Bench);
+        assert_eq!(render.mode, RenderMode::Hq);
+        assert_eq!(render.input, InputSpec::Project(PathBuf::from("layers.moya")));
+        assert_eq!(render.command, CommandSpec::Render {
+            output: PathBuf::from("out.tif"), glow_only: true, depth: Some(SampleDepth::U16),
+        });
+        assert!(matches!(parse(&["bench", "layers.MOYA"]).unwrap().unwrap().command, CommandSpec::Bench { .. }));
         assert!(parse(&["render", "layers.moya", "out.png", "--params", "p.json"]).is_err());
         assert!(parse(&["bench", "layers.moya", "--preset", "p.json", "--index", "0"]).is_err());
     }
@@ -458,23 +489,37 @@ mod tests {
             "render", "in.png", "out.tif", "--preset", "looks.json", "--index", "2",
             "--hq", "--glow-only", "--depth", "16",
         ]).unwrap().unwrap();
-        assert_eq!(render.command, Command::Render);
-        assert_eq!(render.index, Some(2));
-        assert_eq!(render.depth, Some(SampleDepth::U16));
-        assert!(render.hq && render.glow_only);
+        assert_eq!(render.mode, RenderMode::Hq);
+        assert_eq!(render.input, InputSpec::Image {
+            path: PathBuf::from("in.png"),
+            look: LookSource::Preset { path: PathBuf::from("looks.json"), index: 2 },
+        });
+        assert_eq!(render.command, CommandSpec::Render {
+            output: PathBuf::from("out.tif"), glow_only: true, depth: Some(SampleDepth::U16),
+        });
         let bench = parse(&["bench", "in.exr", "--hq", "--iters", "4"]).unwrap().unwrap();
-        assert_eq!(bench.command, Command::Bench);
-        assert_eq!(bench.iters, 4);
+        assert_eq!(bench.command, CommandSpec::Bench {
+            iters: std::num::NonZeroUsize::new(4).unwrap(), interactive: false,
+        });
         let bench = parse(&[
             "bench", "in.exr", "--preset", "looks.json", "--index", "2",
         ]).unwrap().unwrap();
-        assert_eq!(bench.preset, Some(PathBuf::from("looks.json")));
-        assert_eq!(bench.index, Some(2));
+        assert_eq!(bench.input, InputSpec::Image {
+            path: PathBuf::from("in.exr"),
+            look: LookSource::Preset { path: PathBuf::from("looks.json"), index: 2 },
+        });
         let bench = parse(&["bench", "in.exr", "--params", "params.json"]).unwrap().unwrap();
-        assert_eq!(bench.params, Some(PathBuf::from("params.json")));
-        assert_eq!(bench.iters, 9);
-        assert!(!bench.interactive);
-        assert!(parse(&["bench", "in.png", "--interactive"]).unwrap().unwrap().interactive);
+        assert_eq!(bench.input, InputSpec::Image {
+            path: PathBuf::from("in.exr"),
+            look: LookSource::Params(PathBuf::from("params.json")),
+        });
+        assert_eq!(bench.command, CommandSpec::Bench {
+            iters: std::num::NonZeroUsize::new(9).unwrap(), interactive: false,
+        });
+        assert!(matches!(
+            parse(&["bench", "in.png", "--interactive"]).unwrap().unwrap().command,
+            CommandSpec::Bench { interactive: true, .. }
+        ));
         assert!(parse(&["render", "in.png", "out.png", "--params", "params.json"]).is_ok());
         assert!(parse(&["render", "--", "-in.png", "-out.png"]).is_ok());
         assert!(parse(&["--help"]).unwrap().is_none());

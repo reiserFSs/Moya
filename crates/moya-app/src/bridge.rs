@@ -1,13 +1,18 @@
-//! Authenticated localhost transport for the Photoshop bridge.
+//! Authenticated localhost transport and type-safe wire protocol for the Photoshop bridge.
 use anyhow::{Context, Result, bail};
 use eframe::egui;
-use serde::{Deserialize, Serialize};
+use moya_gpu::Depth;
+use moya_io::SampleDepth;
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    fmt,
     fs::{self, OpenOptions},
     io::{self, Write},
     net::{TcpListener, TcpStream},
+    num::NonZeroU32,
+    ops::Deref,
     path::{Path, PathBuf},
     sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc},
     thread::{self, JoinHandle},
@@ -19,12 +24,176 @@ use std::os::unix::fs::OpenOptionsExt;
 
 const PORT: u16 = 47811;
 
+/// Validated 36-character hyphenated hexadecimal UUID identifying a bridge session.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct SessionId(String);
+
+impl SessionId {
+    pub fn parse(id: impl Into<String>) -> Result<Self> {
+        let id = id.into();
+        if !valid_id(&id) { bail!("session id must be a UUID"); }
+        Ok(Self(id))
+    }
+
+    pub fn as_str(&self) -> &str { &self.0 }
+}
+
+impl fmt::Display for SessionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.as_str().fmt(f) }
+}
+
+impl<'de> Deserialize<'de> for SessionId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Self::parse(s).map_err(de::Error::custom)
+    }
+}
+
+/// Filesystem path guaranteed at construction/deserialization to be absolute.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct AbsolutePath(PathBuf);
+
+impl AbsolutePath {
+    pub fn new(path: PathBuf) -> Result<Self> {
+        if !path.is_absolute() { bail!("path must be an absolute path"); }
+        Ok(Self(path))
+    }
+
+    pub fn as_path(&self) -> &Path { &self.0 }
+
+    pub fn into_path_buf(self) -> PathBuf { self.0 }
+
+    pub fn with_file_name(&self, file_name: impl AsRef<std::ffi::OsStr>) -> Self {
+        let next = self.0.with_file_name(file_name);
+        debug_assert!(next.is_absolute());
+        Self(next)
+    }
+
+    pub fn with_extension(&self, ext: impl AsRef<std::ffi::OsStr>) -> Self {
+        let next = self.0.with_extension(ext);
+        debug_assert!(next.is_absolute());
+        Self(next)
+    }
+}
+
+impl Deref for AbsolutePath {
+    type Target = Path;
+    fn deref(&self) -> &Path { &self.0 }
+}
+
+impl<'de> Deserialize<'de> for AbsolutePath {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let path = PathBuf::deserialize(deserializer)?;
+        Self::new(path).map_err(de::Error::custom)
+    }
+}
+
+/// Photoshop document bit depth (`8`, `16`, or `32` on the wire; impossible to hold `24`, `0`, etc.).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BitDepth {
+    Eight,
+    Sixteen,
+    ThirtyTwo,
+}
+
+impl BitDepth {
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Eight => 8,
+            Self::Sixteen => 16,
+            Self::ThirtyTwo => 32,
+        }
+    }
+
+    pub const fn is_float(self) -> bool {
+        matches!(self, Self::ThirtyTwo)
+    }
+}
+
+impl From<SampleDepth> for BitDepth {
+    fn from(depth: SampleDepth) -> Self {
+        match depth {
+            SampleDepth::U8 => Self::Eight,
+            SampleDepth::U16 => Self::Sixteen,
+            SampleDepth::F32 => Self::ThirtyTwo,
+        }
+    }
+}
+
+impl From<BitDepth> for SampleDepth {
+    fn from(depth: BitDepth) -> Self {
+        match depth {
+            BitDepth::Eight => Self::U8,
+            BitDepth::Sixteen => Self::U16,
+            BitDepth::ThirtyTwo => Self::F32,
+        }
+    }
+}
+
+impl From<BitDepth> for Depth {
+    fn from(depth: BitDepth) -> Self {
+        match depth {
+            BitDepth::Eight => Self::Eight,
+            BitDepth::Sixteen => Self::Sixteen,
+            BitDepth::ThirtyTwo => Self::Float,
+        }
+    }
+}
+
+impl Serialize for BitDepth {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_u8(self.as_u8())
+    }
+}
+
+impl<'de> Deserialize<'de> for BitDepth {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        match u8::deserialize(deserializer)? {
+            8 => Ok(Self::Eight),
+            16 => Ok(Self::Sixteen),
+            32 => Ok(Self::ThirtyTwo),
+            other => Err(de::Error::custom(format!("bit depth must be 8, 16, or 32 (got {other})"))),
+        }
+    }
+}
+
+/// Layer opacity percentage guaranteed finite and within `0.0..=100.0`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct PercentOpacity(f32);
+
+impl PercentOpacity {
+    pub fn new(percent: f32) -> Result<Self> {
+        if !percent.is_finite() || !(0.0..=100.0).contains(&percent) {
+            bail!("layer opacity must be between 0 and 100");
+        }
+        Ok(Self(percent))
+    }
+
+    pub fn from_unit(unit: f32) -> Self {
+        let clamped = if unit.is_finite() { unit.clamp(0.0, 1.0) } else { 1.0 };
+        Self(clamped * 100.0)
+    }
+
+    #[cfg(test)]
+    pub fn get(self) -> f32 { self.0 }
+}
+
+impl<'de> Deserialize<'de> for PercentOpacity {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let value = f32::deserialize(deserializer)?;
+        Self::new(value).map_err(de::Error::custom)
+    }
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Edit {
-    pub id: String,
-    pub source: PathBuf,
-    pub project_path: Option<PathBuf>,
+    pub id: SessionId,
+    pub source: AbsolutePath,
+    pub project_path: Option<AbsolutePath>,
     pub document: Document,
     pub return_mode: ReturnMode,
 }
@@ -33,19 +202,19 @@ pub struct Edit {
 pub struct Document {
     pub name: String,
     pub id: i64,
-    pub depth: u8,
-    pub width: u32,
-    pub height: u32,
+    pub depth: BitDepth,
+    pub width: NonZeroU32,
+    pub height: NonZeroU32,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ReturnMode {
     Layers,
     Composite,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum LayerBlend {
     Screen,
@@ -54,59 +223,108 @@ pub enum LayerBlend {
     Normal,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct ResultLayer {
-    pub path: PathBuf,
+    pub path: AbsolutePath,
     pub name: String,
     pub blend: LayerBlend,
-    pub opacity: f32,
+    pub opacity: PercentOpacity,
     pub visible: bool,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ResultMessage {
-    pub id: String,
-    pub depth: u8,
-    pub return_mode: ReturnMode,
-    pub group_name: String,
-    pub layers: Vec<ResultLayer>,
-    pub composite: Option<PathBuf>,
-    pub project_path: PathBuf,
+/// Mutually exclusive bridge result payload: `Layers` cannot carry a `composite`, and `Composite`
+/// cannot carry `layers` or omit its path. Wire serialization emits the exact UXP JSON shape.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ResultPayload {
+    Layers(Vec<ResultLayer>),
+    Composite(AbsolutePath),
 }
 
-impl ResultMessage {
-    pub fn validate(&self) -> Result<()> {
-        if !valid_id(&self.id) { bail!("result id must be a UUID"); }
-        if !matches!(self.depth, 8 | 16 | 32) { bail!("result depth must be 8, 16, or 32"); }
-        if self.group_name != "Moya" { bail!("result groupName must be Moya"); }
-        if !self.project_path.is_absolute() { bail!("projectPath must be an absolute path"); }
-        match self.return_mode {
-            ReturnMode::Layers if self.composite.is_some() => bail!("layers result cannot have a composite"),
-            ReturnMode::Composite if self.composite.as_ref().is_none_or(|path| !path.is_absolute())
-                || !self.layers.is_empty() => bail!("composite result needs an absolute composite path and no layers"),
-            _ => {}
-        }
-        for layer in &self.layers {
-            if !layer.path.is_absolute() { bail!("layer path must be absolute"); }
-            if !layer.opacity.is_finite() || !(0.0..=100.0).contains(&layer.opacity) {
-                bail!("layer opacity must be between 0 and 100");
-            }
-        }
-        Ok(())
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResultMessage {
+    pub id: SessionId,
+    pub depth: BitDepth,
+    pub payload: ResultPayload,
+    pub project_path: AbsolutePath,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResultMessageWire {
+    id: SessionId,
+    depth: BitDepth,
+    return_mode: ReturnMode,
+    group_name: String,
+    layers: Vec<ResultLayer>,
+    composite: Option<AbsolutePath>,
+    project_path: AbsolutePath,
+}
+
+impl Serialize for ResultMessage {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let (return_mode, layers, composite) = match &self.payload {
+            ResultPayload::Layers(layers) => (ReturnMode::Layers, layers.clone(), None),
+            ResultPayload::Composite(path) => (ReturnMode::Composite, Vec::new(), Some(path.clone())),
+        };
+        ResultMessageWire {
+            id: self.id.clone(),
+            depth: self.depth,
+            return_mode,
+            group_name: "Moya".into(),
+            layers,
+            composite,
+            project_path: self.project_path.clone(),
+        }.serialize(serializer)
     }
+}
+
+impl<'de> Deserialize<'de> for ResultMessage {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let wire = ResultMessageWire::deserialize(deserializer)?;
+        if wire.group_name != "Moya" {
+            return Err(de::Error::custom("result groupName must be Moya"));
+        }
+        let payload = match (wire.return_mode, wire.composite) {
+            (ReturnMode::Layers, None) => ResultPayload::Layers(wire.layers),
+            (ReturnMode::Layers, Some(_)) => {
+                return Err(de::Error::custom("layers result cannot have a composite"));
+            }
+            (ReturnMode::Composite, Some(path)) if wire.layers.is_empty() => {
+                ResultPayload::Composite(path)
+            }
+            (ReturnMode::Composite, _) => {
+                return Err(de::Error::custom("composite result needs an absolute composite path and no layers"));
+            }
+        };
+        Ok(Self {
+            id: wire.id,
+            depth: wire.depth,
+            payload,
+            project_path: wire.project_path,
+        })
+    }
+}
+
+/// Exhaustive set of messages Moya sends over the bridge (no untyped `serde_json::Value` replies).
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum OutboundMessage {
+    Opened { id: SessionId },
+    Cancelled { id: SessionId },
+    Error { id: SessionId, message: String },
+    Result(ResultMessage),
 }
 
 pub enum Event {
     Edit(Edit),
-    Placed(String),
-    Error { id: String, message: String },
+    Placed(SessionId),
+    Error { id: SessionId, message: String },
     Disconnected,
 }
 
 pub struct Bridge {
     pub events: mpsc::Receiver<Event>,
-    outgoing: mpsc::Sender<Value>,
+    outgoing: mpsc::Sender<OutboundMessage>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     discovery: PathBuf,
@@ -161,8 +379,8 @@ impl Bridge {
         }
     }
 
-    pub fn send(&self, value: Value) {
-        let _ = self.outgoing.send(value);
+    pub fn send(&self, message: OutboundMessage) {
+        let _ = self.outgoing.send(message);
     }
 }
 
@@ -231,12 +449,15 @@ fn accept_socket(stream: TcpStream) -> Result<WebSocket<TcpStream>> {
     Ok(socket)
 }
 
-fn authenticated(value: &Value, token: &str) -> bool {
-    value["type"] == "hello" && value["version"].as_u64() == Some(2)
-        && value["token"].as_str() == Some(token)
-        && value["client"] == "moya-bridge"
-        && value["nonce"].as_str().is_some_and(|nonce|
-            nonce.len() == 64 && nonce.bytes().all(|byte| byte.is_ascii_hexdigit()))
+fn authenticated_nonce<'a>(value: &'a Value, token: &str) -> Option<&'a str> {
+    if value["type"] != "hello" || value["version"].as_u64() != Some(2)
+        || value["token"].as_str() != Some(token)
+        || value["client"] != "moya-bridge"
+    {
+        return None;
+    }
+    value["nonce"].as_str().filter(|nonce|
+        nonce.len() == 64 && nonce.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 fn valid_id(id: &str) -> bool {
@@ -247,32 +468,15 @@ fn valid_id(id: &str) -> bool {
 
 fn parse_event(value: Value) -> Result<Event> {
     match value["type"].as_str() {
-        Some("edit") => {
-            let edit: Edit = serde_json::from_value(value)?;
-            if !valid_id(&edit.id) { bail!("edit id must be a UUID"); }
-            if !edit.source.is_absolute() { bail!("source must be an absolute path"); }
-            if edit.project_path.as_ref().is_some_and(|path| !path.is_absolute()) {
-                bail!("projectPath must be an absolute path");
-            }
-            if !matches!(edit.document.depth, 8 | 16 | 32) {
-                bail!("document depth must be 8, 16, or 32");
-            }
-            if edit.document.width == 0 || edit.document.height == 0 {
-                bail!("document dimensions must be nonzero");
-            }
-            Ok(Event::Edit(edit))
+        Some("edit") => Ok(Event::Edit(serde_json::from_value(value)?)),
+        Some("placed") => {
+            let id = SessionId::parse(value["id"].as_str().context("missing message id")?)?;
+            Ok(Event::Placed(id))
         }
-        Some("placed") | Some("error") => {
-            let id = value["id"].as_str().context("missing message id")?;
-            if !valid_id(id) { bail!("message id must be a UUID"); }
-            if value["type"] == "placed" {
-                Ok(Event::Placed(id.into()))
-            } else {
-                Ok(Event::Error {
-                    id: id.into(),
-                    message: value["message"].as_str().context("missing error message")?.into(),
-                })
-            }
+        Some("error") => {
+            let id = SessionId::parse(value["id"].as_str().context("missing message id")?)?;
+            let message = value["message"].as_str().context("missing error message")?.into();
+            Ok(Event::Error { id, message })
         }
         _ => bail!("unsupported bridge message"),
     }
@@ -283,8 +487,8 @@ fn pending(error: &tungstenite::Error) -> bool {
         if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut))
 }
 
-fn send(socket: &mut WebSocket<TcpStream>, value: Value) -> bool {
-    match socket.send(Message::Text(value.to_string().into())) {
+fn send_json(socket: &mut WebSocket<TcpStream>, text: String) -> bool {
+    match socket.send(Message::Text(text.into())) {
         Ok(()) => true,
         Err(error) => pending(&error),
     }
@@ -295,121 +499,169 @@ fn notify(events: &mpsc::Sender<Event>, ctx: &egui::Context, event: Event) {
     ctx.request_repaint();
 }
 
+/// Unauthenticated socket bounded to a 4 KiB frame ceiling and 1-second hello deadline.
+struct UnauthenticatedSocket {
+    socket: WebSocket<TcpStream>,
+    started: Instant,
+}
+
+enum HandshakePoll {
+    Pending(UnauthenticatedSocket),
+    Authenticated(AuthenticatedClient),
+    Rejected,
+}
+
+impl UnauthenticatedSocket {
+    fn new(socket: WebSocket<TcpStream>) -> Self {
+        Self { socket, started: Instant::now() }
+    }
+
+    fn poll(mut self, token: &str) -> HandshakePoll {
+        if self.started.elapsed() > Duration::from_secs(1) {
+            let _ = self.socket.close(None);
+            return HandshakePoll::Rejected;
+        }
+        let proof = match self.socket.read() {
+            Ok(Message::Text(text)) if text.len() <= 4096 => {
+                serde_json::from_str::<Value>(&text).ok()
+                    .and_then(|value| authenticated_nonce(&value, token).map(|nonce| server_proof(token, nonce)))
+            }
+            Ok(Message::Ping(_) | Message::Pong(_)) => {
+                let _ = self.socket.flush();
+                return HandshakePoll::Pending(self);
+            }
+            Ok(_) => None,
+            Err(error) if pending(&error) => return HandshakePoll::Pending(self),
+            Err(_) => None,
+        };
+        let Some(proof) = proof else {
+            let _ = self.socket.close(None);
+            return HandshakePoll::Rejected;
+        };
+        self.socket.set_config(|config| {
+            config.max_message_size = Some(1024 * 1024);
+            config.max_frame_size = Some(1024 * 1024);
+        });
+        let hello = json!({
+            "type": "hello", "app": "moya", "version": 2, "appVersion": env!("CARGO_PKG_VERSION"),
+            "proof": proof,
+        });
+        if send_json(&mut self.socket, hello.to_string()) {
+            HandshakePoll::Authenticated(AuthenticatedClient(self.socket))
+        } else {
+            let _ = self.socket.close(None);
+            HandshakePoll::Rejected
+        }
+    }
+}
+
+/// Socket proven to have completed the mutual token+nonce handshake; the only type allowed in
+/// `active` or permitted to emit events / receive [`OutboundMessage`]s.
+struct AuthenticatedClient(WebSocket<TcpStream>);
+
+enum TurnStatus {
+    Connected,
+    Disconnected,
+}
+
+impl AuthenticatedClient {
+    fn poll_turn(
+        &mut self,
+        events: &mpsc::Sender<Event>,
+        outgoing: &mpsc::Receiver<OutboundMessage>,
+        ctx: &egui::Context,
+    ) -> TurnStatus {
+        // Bound each turn so a busy client cannot delay shutdown or a replacement.
+        for _ in 0..32 {
+            match self.0.read() {
+                Ok(Message::Text(text)) => {
+                    let value = serde_json::from_str::<Value>(&text);
+                    let id = value.as_ref().ok().and_then(|v| v["id"].as_str())
+                        .unwrap_or("").to_owned();
+                    match value.map_err(anyhow::Error::from).and_then(parse_event) {
+                        Ok(event) => notify(events, ctx, event),
+                        Err(error) => {
+                            let reply = json!({"type":"error", "id":id, "message":error.to_string()});
+                            if !send_json(&mut self.0, reply.to_string()) {
+                                return TurnStatus::Disconnected;
+                            }
+                        }
+                    }
+                }
+                Ok(Message::Close(_)) => return TurnStatus::Disconnected,
+                Ok(Message::Ping(_) | Message::Pong(_)) => {}
+                Ok(_) => return TurnStatus::Disconnected,
+                Err(error) if pending(&error) => break,
+                Err(_) => return TurnStatus::Disconnected,
+            }
+        }
+        for message in outgoing.try_iter().take(32) {
+            let text = serde_json::to_string(&message).expect("OutboundMessage serializes");
+            if !send_json(&mut self.0, text) {
+                return TurnStatus::Disconnected;
+            }
+        }
+        if let Err(error) = self.0.flush() && !pending(&error) {
+            return TurnStatus::Disconnected;
+        }
+        TurnStatus::Connected
+    }
+
+    fn close(mut self) {
+        let _ = self.0.close(None);
+    }
+}
+
 fn serve(
     listeners: Vec<TcpListener>,
     token: &str,
     stop: Arc<AtomicBool>,
     events: mpsc::Sender<Event>,
-    outgoing: mpsc::Receiver<Value>,
+    outgoing: mpsc::Receiver<OutboundMessage>,
     ctx: egui::Context,
 ) {
-    let mut active: Option<WebSocket<TcpStream>> = None;
-    let mut candidates: Vec<(WebSocket<TcpStream>, Instant)> = Vec::new();
+    let mut active: Option<AuthenticatedClient> = None;
+    let mut candidates: Vec<UnauthenticatedSocket> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
         // Bound unauthenticated connections and handshake time without disturbing the active client.
         for listener in &listeners {
             for _ in 0..4 {
                 let Ok((stream, _)) = listener.accept() else { break };
-                if candidates.len() >= 8 { candidates.remove(0); }
+                if candidates.len() >= 8 {
+                    let mut evicted = candidates.remove(0);
+                    let _ = evicted.socket.close(None);
+                }
                 if let Ok(socket) = accept_socket(stream) {
-                    candidates.push((socket, Instant::now()));
+                    candidates.push(UnauthenticatedSocket::new(socket));
                 }
             }
         }
-        let mut index = 0;
-        while index < candidates.len() {
-            let (socket, started) = &mut candidates[index];
-            let mut remove = started.elapsed() > Duration::from_secs(1);
-            let mut accept = false;
-            let mut proof = String::new();
-            if !remove {
-                match socket.read() {
-                    Ok(Message::Text(text)) => {
-                        accept = text.len() <= 4096 && serde_json::from_str::<Value>(&text).ok()
-                            .is_some_and(|value| {
-                                if !authenticated(&value, token) { return false; }
-                                proof = server_proof(token, value["nonce"].as_str().unwrap());
-                                true
-                            });
-                        remove = true;
-                    }
-                    Ok(Message::Ping(_) | Message::Pong(_)) => { let _ = socket.flush(); }
-                    Ok(_) => remove = true,
-                    Err(error) => remove = !pending(&error),
-                }
-            }
-            if remove {
-                let (mut socket, _) = candidates.remove(index);
-                socket.set_config(|config| {
-                    config.max_message_size = Some(1024 * 1024);
-                    config.max_frame_size = Some(1024 * 1024);
-                });
-                if accept && send(&mut socket, json!({
-                    "type": "hello", "app": "moya", "version": 2, "appVersion": env!("CARGO_PKG_VERSION"),
-                    "proof": proof,
-                })) {
-                    if let Some(mut previous) = active.take() {
-                        let _ = previous.close(None);
+        let mut retained = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            match candidate.poll(token) {
+                HandshakePoll::Pending(still_waiting) => retained.push(still_waiting),
+                HandshakePoll::Authenticated(client) => {
+                    if let Some(previous) = active.replace(client) {
+                        previous.close();
                         notify(&events, &ctx, Event::Disconnected);
                     }
-                    active = Some(socket);
-                } else {
-                    let _ = socket.close(None);
                 }
-            } else {
-                index += 1;
+                HandshakePoll::Rejected => {}
             }
         }
-        let mut disconnected = false;
-        if let Some(socket) = &mut active {
-            // Bound each turn so a busy client cannot delay shutdown or a replacement.
-            for _ in 0..32 {
-                match socket.read() {
-                    Ok(Message::Text(text)) => {
-                        let value = serde_json::from_str::<Value>(&text);
-                        let id = value.as_ref().ok().and_then(|v| v["id"].as_str())
-                            .unwrap_or("").to_owned();
-                        match value.map_err(anyhow::Error::from).and_then(parse_event) {
-                            Ok(event) => notify(&events, &ctx, event),
-                            Err(error) => {
-                                if !send(socket, json!({"type":"error", "id":id, "message":error.to_string()})) {
-                                    disconnected = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    Ok(Message::Close(_)) => { disconnected = true; break; }
-                    Ok(Message::Ping(_) | Message::Pong(_)) => {}
-                    Ok(_) => {
-                        disconnected = true;
-                        break;
-                    }
-                    Err(error) => {
-                        disconnected = !pending(&error);
-                        break;
-                    }
-                }
-            }
-            if !disconnected {
-                for value in outgoing.try_iter().take(32) {
-                    if !send(socket, value) { disconnected = true; break; }
-                }
-                if let Err(error) = socket.flush() {
-                    disconnected |= !pending(&error);
-                }
+        candidates = retained;
+        if let Some(client) = &mut active {
+            if matches!(client.poll_turn(&events, &outgoing, &ctx), TurnStatus::Disconnected) {
+                active = None;
+                notify(&events, &ctx, Event::Disconnected);
             }
         } else {
             // Responses belong to the connection that requested them, never its successor.
             for _ in outgoing.try_iter() {}
         }
-        if disconnected {
-            active = None;
-            notify(&events, &ctx, Event::Disconnected);
-        }
         thread::sleep(Duration::from_millis(10));
     }
-    if let Some(mut socket) = active { let _ = socket.close(None); }
+    if let Some(client) = active { client.close(); }
 }
 
 #[cfg(test)]
@@ -510,12 +762,12 @@ mod tests {
     fn authentication_and_edit_validation() {
         let temporary = std::env::temp_dir();
         let hello = json!({"type":"hello", "version":2, "token":"secret", "client":"moya-bridge", "nonce":"0".repeat(64)});
-        assert!(authenticated(&hello, "secret"));
-        assert!(!authenticated(&hello, "wrong"));
+        assert!(authenticated_nonce(&hello, "secret").is_some());
+        assert!(authenticated_nonce(&hello, "wrong").is_none());
         for (field, value) in [("type", json!("edit")), ("version", json!(1)), ("client", json!("other"))] {
             let mut invalid = hello.clone();
             invalid[field] = value;
-            assert!(!authenticated(&invalid, "secret"));
+            assert!(authenticated_nonce(&invalid, "secret").is_none());
         }
         let edit = json!({
             "type":"edit", "id":"00112233-4455-6677-8899-aabbccddeeff",
@@ -550,41 +802,70 @@ mod tests {
     #[test]
     fn result_layers_round_trip_and_validation() {
         let temporary = std::env::temp_dir();
-        let mut result = ResultMessage {
-            id: "00112233-4455-6677-8899-aabbccddeeff".into(),
-            depth: 16,
-            return_mode: ReturnMode::Layers,
-            group_name: "Moya".into(),
-            layers: vec![
-                ResultLayer { path: temporary.join("first.tif"), name: "Bottom".into(),
-                    blend: LayerBlend::Screen, opacity: 100.0, visible: true },
-                ResultLayer { path: temporary.join("second.tif"), name: "Top".into(),
-                    blend: LayerBlend::LinearDodge, opacity: 37.5, visible: false },
-            ],
-            composite: None,
-            project_path: temporary.join("session.moya"),
+        let id = SessionId::parse("00112233-4455-6677-8899-aabbccddeeff").unwrap();
+        let result = ResultMessage {
+            id,
+            depth: BitDepth::Sixteen,
+            payload: ResultPayload::Layers(vec![
+                ResultLayer {
+                    path: AbsolutePath::new(temporary.join("first.tif")).unwrap(),
+                    name: "Bottom".into(),
+                    blend: LayerBlend::Screen,
+                    opacity: PercentOpacity::new(100.0).unwrap(),
+                    visible: true,
+                },
+                ResultLayer {
+                    path: AbsolutePath::new(temporary.join("second.tif")).unwrap(),
+                    name: "Top".into(),
+                    blend: LayerBlend::LinearDodge,
+                    opacity: PercentOpacity::new(37.5).unwrap(),
+                    visible: false,
+                },
+            ]),
+            project_path: AbsolutePath::new(temporary.join("session.moya")).unwrap(),
         };
-        result.validate().unwrap();
-        let value = serde_json::to_value(&result).unwrap();
+        let value = serde_json::to_value(OutboundMessage::Result(result.clone())).unwrap();
+        assert_eq!(value["type"], "result");
         assert_eq!(value["returnMode"], "layers");
         assert_eq!(value["groupName"], "Moya");
+        assert!(value["composite"].is_null());
         assert_eq!(value["layers"][1]["blend"], "linearDodge");
-        let decoded: ResultMessage = serde_json::from_value(value).unwrap();
-        assert_eq!(decoded.layers[0].name, "Bottom");
-        assert!(!decoded.layers[1].visible);
-        result.layers[0].opacity = f32::NAN;
-        assert!(result.validate().is_err());
-        result.layers[0].opacity = 101.0;
-        assert!(result.validate().is_err());
-        result.layers[0].opacity = 0.0;
-        result.layers[0].path = "relative.tif".into();
-        assert!(result.validate().is_err());
-        result.layers.clear();
-        result.return_mode = ReturnMode::Composite;
-        assert!(result.validate().is_err());
-        result.composite = Some(temporary.join("composite.tif"));
-        result.validate().unwrap();
-        result.project_path = "relative.moya".into();
-        assert!(result.validate().is_err());
+        assert_eq!(value["layers"][1]["opacity"], 37.5);
+        let decoded: ResultMessage = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(decoded, result);
+        if let ResultPayload::Layers(layers) = &decoded.payload {
+            assert_eq!(layers[0].name, "Bottom");
+            assert!(!layers[1].visible);
+            assert_eq!(layers[1].opacity.get(), 37.5);
+        } else {
+            panic!("expected Layers payload");
+        }
+        // Invalid values are rejected at parse/construction boundaries:
+        assert!(PercentOpacity::new(f32::NAN).is_err());
+        assert!(PercentOpacity::new(101.0).is_err());
+        assert!(AbsolutePath::new("relative.tif".into()).is_err());
+        let mut bad = value.clone();
+        bad["layers"][0]["opacity"] = json!(101.0);
+        assert!(serde_json::from_value::<ResultMessage>(bad).is_err());
+        let mut bad = value.clone();
+        bad["layers"][0]["path"] = json!("relative.tif");
+        assert!(serde_json::from_value::<ResultMessage>(bad).is_err());
+        let mut bad = value.clone();
+        bad["composite"] = json!(temporary.join("unexpected.tif"));
+        assert!(serde_json::from_value::<ResultMessage>(bad).is_err());
+        let mut bad = value.clone();
+        bad["returnMode"] = json!("composite");
+        assert!(serde_json::from_value::<ResultMessage>(bad).is_err());
+        let composite_msg = ResultMessage {
+            payload: ResultPayload::Composite(AbsolutePath::new(temporary.join("composite.tif")).unwrap()),
+            ..result
+        };
+        let comp_value = serde_json::to_value(&composite_msg).unwrap();
+        assert_eq!(comp_value["returnMode"], "composite");
+        assert_eq!(comp_value["layers"], json!([]));
+        assert_eq!(serde_json::from_value::<ResultMessage>(comp_value).unwrap(), composite_msg);
+        let mut bad_project = value;
+        bad_project["projectPath"] = json!("relative.moya");
+        assert!(serde_json::from_value::<ResultMessage>(bad_project).is_err());
     }
 }

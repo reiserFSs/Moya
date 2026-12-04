@@ -12,7 +12,7 @@ use std::{collections::HashMap, sync::Arc};
 use moya_core::{CaChannels, CaType, DocGeometry, GlareBlend, GlareRays, Highlights, LayerBlend, LayerInput, LayerSettings, Params, RenderMode, SpectrumBlend, Transition};
 use moya_gpu::{BlendMode as B, Depth, Gpu, GradientStop, Image, RadialQuality};
 mod document;
-pub use document::{Document, DocumentOutput, LayerInputs, RenderRequest, ViewRegion, RegionQuality, RefineState, RefineJob, RefineTicket, RefinedGlow};
+pub use document::{DetachedHq, DetachedLayer, Document, DocumentOutput, LayerInputs, RenderRequest, ViewRegion, RegionQuality, RefineState, RefineJob, RefineTicket, RefinedGlow};
 
 struct RenderOutput {
     pub glow: Image,
@@ -129,6 +129,9 @@ impl LayerStages {
     }
 
     fn prepare(&mut self, p: &Params, mode: RenderMode) {
+        self.prepare_with_capped(p, mode, None);
+    }
+    fn prepare_with_capped(&mut self, p: &Params, mode: RenderMode, capped_override: Option<&Image>) {
         let key=WorkingKey{mode,highlights:p.highlights,host_depth:self.host_depth};
         if self.working.as_ref().is_some_and(|w|w.key==key) { return; }
         let g = &self.gpu;
@@ -137,8 +140,11 @@ impl LayerStages {
         // Photoshop resampling writes the current document grid before the
         // Color-mode luminance merge; thresholding must not see fractional codes.
         let native=|image:Image| if self.host_depth==Depth::Float {image} else {g.convert_depth(&image,self.host_depth,self.host_depth)};
-        let capped=if !self.source_is_working && (cw,ch)!=(self.source.width(),self.source.height()) {Some(native(g.resize_bicubic(&self.source,cw,ch)))} else {None};
-        let base=capped.as_ref().unwrap_or(&self.source);
+        let owned_capped=if !self.source_is_working && capped_override.is_none() && (cw,ch)!=(self.source.width(),self.source.height()) {
+            Some(native(g.resize_bicubic(&self.source,cw,ch)))
+        } else {None};
+        let base=if self.source_is_working { self.source.as_ref() }
+            else { capped_override.or(owned_capped.as_ref()).unwrap_or(&self.source) };
         let source=if (w,h)==(base.width(),base.height()) {g.copy(base)} else {native(g.resize_bilinear(base,w,h))};
         let color = if p.highlights == Highlights::Flatten {
             let flattened = native(g.highlights_flatten(base,self.host_depth));
@@ -166,9 +172,10 @@ impl LayerStages {
         };
         m=self.native(m,w.depth);
         if let Some(mask)=&self.mask {
-            let mask=if (mask.width(),mask.height())==(m.width(),m.height()) {g.copy(mask)} else {g.resize_bilinear(mask,m.width(),m.height())};
+            let resized=((mask.width(),mask.height())!=(m.width(),m.height())).then(||g.resize_bilinear(mask,m.width(),m.height()));
+            let mask=resized.as_ref().unwrap_or(mask);
             // CALIBRATE: ML indexing is ambiguous; multiply the thresholded luminance by mask.R.
-            let gray=g.extract_channel(&mask,0);
+            let gray=g.extract_channel(mask,0);
             m=self.native(g.apply_image(&m,&gray,B::Multiply,1.,false,w.depth),w.depth);
         }
         let e=self.native(g.apply_image(&color,&m,B::Multiply,1.,false,w.depth),w.depth);
@@ -188,7 +195,7 @@ impl LayerStages {
             .map(|(pos,rgb)|GradientStop{pos,rgb:rgb.map(|v|v/255.)});
         self.native(g.gradient_map(&e,&stops,if depth==Depth::Float {Depth::Sixteen} else {depth}),if depth==Depth::Float {Depth::Sixteen} else {depth})
     }
-    fn ensure_extraction(&mut self,p:&Params)->u64 {
+    fn ensure_extraction(&mut self,p:&Params,want_heatmap:bool)->u64 {
         let working=self.working.as_ref().unwrap();
         let depth=working.depth;
         // Key only the controls extraction reads at this working depth.
@@ -203,11 +210,13 @@ impl LayerStages {
             self.extraction_cache=Some(self.cached(key,vec![Arc::new(image)],vec![depth]));
         }
         let generation=self.extraction_cache.as_ref().unwrap().generation;
-        let heatmap_key=HeatmapKey{upstream:generation,depth};
-        if !self.heatmap_cache.as_ref().is_some_and(|c|c.key==heatmap_key) {
-            self.heatmap_cache=None; self.output_cache=None;
-            let image=self.heatmap(&self.extraction_cache.as_ref().unwrap().images[0],depth);
-            self.heatmap_cache=Some(self.cached(heatmap_key,vec![Arc::new(image)],vec![depth]));
+        if want_heatmap {
+            let heatmap_key=HeatmapKey{upstream:generation,depth};
+            if !self.heatmap_cache.as_ref().is_some_and(|c|c.key==heatmap_key) {
+                self.heatmap_cache=None; self.output_cache=None;
+                let image=self.heatmap(&self.extraction_cache.as_ref().unwrap().images[0],depth);
+                self.heatmap_cache=Some(self.cached(heatmap_key,vec![Arc::new(image)],vec![depth]));
+            }
         }
         generation
     }
@@ -223,7 +232,7 @@ impl LayerStages {
     pub fn render_preview(&mut self,params:&Params,mode:RenderMode,view:&ViewFlags)->Image {
         if !view.xray { return self.render(params,mode,view).composite; }
         let mut p=params.clone(); p.sanitize(); self.prepare(&p,mode);
-        self.ensure_extraction(&p);
+        self.ensure_extraction(&p,true);
         let working=self.working.as_ref().unwrap().clone();
         let xray=self.output_heatmap(&self.heatmap_cache.as_ref().unwrap().images[0],&p,mode);
         let g=&self.gpu;
@@ -264,14 +273,22 @@ impl LayerStages {
         let hq=mode==RenderMode::Hq;
         // Draft retains the same complete output cache across stack/view requests.
         let (want_composite,want_xray)=if hq {(want_composite,want_xray)} else {(true,true)};
+        let want_heatmap=!hq || want_xray || (want_composite && view.xray);
         if hq {self.clear_stage_cache();}
         let mut p=params.clone(); p.sanitize(); self.prepare(&p,mode);
-        let g=self.gpu.clone(); let working=self.working.as_ref().unwrap().clone();
-        let extraction_generation=self.ensure_extraction(&p);
+        let g=self.gpu.clone();
+        let extraction_generation=self.ensure_extraction(&p,want_heatmap);
         let extraction=self.extraction_cache.as_ref().unwrap().images[0].clone();
-        let heatmap=self.heatmap_cache.as_ref().unwrap().images[0].clone();
-        let heatmap_generation=self.heatmap_cache.as_ref().unwrap().generation;
-        let mut depth=working.depth;
+        let heatmap=want_heatmap.then(||self.heatmap_cache.as_ref().unwrap().images[0].clone());
+        let heatmap_generation=self.heatmap_cache.as_ref().map_or(0,|c|c.generation);
+        let mut depth=self.working.as_ref().unwrap().depth;
+        let working_source=if hq {
+            // Release working grids (source, color, luminance) and mask snapshot before glare/glow peaks.
+            self.working=None; self.mask=None;
+            self.source.as_ref().clone()
+        } else {
+            self.working.as_ref().unwrap().source.clone()
+        };
         checkpoint("extraction",&extraction,depth);
         let exposure_key=ExposureKey::new(extraction_generation,&p);
         if !self.exposure_cache.as_ref().is_some_and(|c|c.key==exposure_key) {
@@ -433,12 +450,9 @@ impl LayerStages {
         let ca_image=ca.images[0].clone();
         drop(bp);
         if hq {self.ca_cache=None; self.heatmap_cache=None;}
-        let working_source=if hq {self.source.as_ref().clone()} else {working.source.clone()};
-        if hq {self.working=None;}
-        drop(working);
         if !self.output_cache.as_ref().is_some_and(|c|c.key==output_key) {
             self.output_cache=None;
-            let output=self.finish(&p,mode,view,&ca_image,&heatmap,&working_source,want_composite,want_xray,expand_glow);
+            let output=self.finish(&p,mode,view,&ca_image,heatmap.as_ref(),&working_source,want_composite,want_xray,expand_glow);
             self.output_cache=Some(self.cached(output_key,output,vec![]));
         }
         let output=self.output_cache.as_ref().unwrap();
@@ -590,7 +604,7 @@ impl LayerStages {
         }
         image
     }
-    fn finish(&self,p:&Params,mode:RenderMode,view:&ViewFlags,ca:&Image,heatmap:&Arc<Image>,working_source:&Image,want_composite:bool,want_xray:bool,expand_glow:bool)->Vec<Arc<Image>> {
+    fn finish(&self,p:&Params,mode:RenderMode,view:&ViewFlags,ca:&Image,heatmap:Option<&Arc<Image>>,working_source:&Image,want_composite:bool,want_xray:bool,expand_glow:bool)->Vec<Arc<Image>> {
         let g=&self.gpu;
         let depth=if p.hdr32 {Depth::Float} else {Depth::Sixteen};
         let glow=if p.unmult && (view.solo || mode==RenderMode::Hq) {
@@ -600,7 +614,7 @@ impl LayerStages {
         } else {g.convert_depth(ca,depth,Depth::Eight)};
         let working_glow=Arc::new(glow);
         let mut glow=working_glow.clone();
-        let xray=if want_xray || (want_composite && view.xray) {self.output_heatmap(heatmap,p,mode)} else {working_glow.clone()};
+        let xray=if want_xray || (want_composite && view.xray) {self.output_heatmap(heatmap.expect("requested heatmap"),p,mode)} else {working_glow.clone()};
         let source=if mode==RenderMode::Hq {self.source.as_ref()} else {working_source};
         // HQ returns original document dimensions even when the 4000px working cap applies.
         if expand_glow && mode==RenderMode::Hq && (glow.width(),glow.height())!=(self.geometry.orig_w,self.geometry.orig_h) {

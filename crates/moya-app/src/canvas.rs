@@ -1,7 +1,8 @@
-use crate::{App, Preview, mask::{BrushSettings, GradientKind, MaskView, Tool}};
+use crate::{App, Preview, layers::LayerStack, mask::{BrushSettings, GradientKind, MaskView, Tool}};
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use moya_gpu::wgpu;
 use moya_gpu::{Depth, Filter, Image, ViewMap};
+use moya_io::SampleDepth;
 use moya_pipeline::{LayerInputs, RefineState, RegionQuality, ViewRegion};
 use std::time::{Duration, Instant};
 
@@ -9,6 +10,48 @@ struct Viewport {
     result: Preview,
     source: Option<Preview>,
     quality: RegionQuality,
+}
+
+/// Typed interaction parameters for magnified viewport invalidation (replacing raw slice indices into `[u32; 13]`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct InteractionKey {
+    region: (u32, u32, u32, u32),
+    zoom_bits: u32,
+    export_depth: SampleDepth,
+    glow_only: bool,
+    rect_min_bits: [u32; 2],
+    show_source: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ViewportKey {
+    interaction: InteractionKey,
+    out_size: [u32; 2],
+    refine_ready: bool,
+}
+
+/// Magnified viewport & background refine state; impossible to retain viewport GPU textures or
+/// non-`Idle` refine state when unmagnified.
+#[derive(Default)]
+enum MagnificationState {
+    #[default]
+    Unmagnified,
+    Magnified {
+        viewport: Option<Viewport>,
+        key: Option<ViewportKey>,
+        refine: RefineState,
+    },
+}
+
+/// Mutually exclusive pointer gestures on the canvas; replaces `App.set_center`,
+/// `stroke_active`, `stroke_layer`, and `gradient_drag`.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) enum CanvasGesture {
+    #[default]
+    Idle,
+    PickRaysCenter,
+    BrushStroke { layer_id: u64 },
+    GradientDrag { layer_id: u64, start: [f32; 2], end: [f32; 2] },
 }
 
 pub(super) struct CanvasState {
@@ -19,14 +62,9 @@ pub(super) struct CanvasState {
     divider: f32,
     source: Option<Preview>,
     source_dirty: bool,
-    stroke_active: bool,
-    stroke_layer: Option<u64>,
-    gradient_drag: Option<([f32; 2], [f32; 2], u64)>,
-    viewport: Option<Viewport>,
-    viewport_key: Option<[u32; 13]>,
+    pub(crate) gesture: CanvasGesture,
+    magnification: MagnificationState,
     last_interaction: Instant,
-    refine: RefineState,
-    magnified: bool,
 }
 
 impl Default for CanvasState {
@@ -39,14 +77,9 @@ impl Default for CanvasState {
             divider: 0.5,
             source: None,
             source_dirty: true,
-            stroke_active: false,
-            stroke_layer: None,
-            gradient_drag: None,
-            viewport: None,
-            viewport_key: None,
+            gesture: CanvasGesture::Idle,
+            magnification: MagnificationState::Unmagnified,
             last_interaction: Instant::now(),
-            refine: RefineState::Idle,
-            magnified: false,
         }
     }
 }
@@ -56,15 +89,24 @@ impl CanvasState {
         self.fit = true;
         self.pan = Vec2::ZERO;
         self.source_dirty = true;
-        self.stroke_active = false;
-        self.stroke_layer = None;
-        self.gradient_drag = None;
+        self.gesture = CanvasGesture::Idle;
         self.invalidate();
     }
 
     pub(super) fn invalidate(&mut self) {
-        self.viewport_key = None;
+        if let MagnificationState::Magnified { key, .. } = &mut self.magnification {
+            *key = None;
+        }
         self.last_interaction = Instant::now();
+    }
+
+    pub(crate) fn end_active_stroke(&mut self, stack: &mut LayerStack) {
+        if let CanvasGesture::BrushStroke { layer_id } = self.gesture {
+            if let Some(layer) = stack.get_mut(layer_id) {
+                layer.mask.end_stroke();
+            }
+            self.gesture = CanvasGesture::Idle;
+        }
     }
 
     fn zoom_at(&mut self, factor: f32, cursor: Pos2, center: Pos2) {
@@ -104,58 +146,67 @@ impl App {
         Preview { texture, id, size }
     }
 
-    fn clear_viewport(&mut self) {
-        if let Some(viewport) = self.canvas.viewport.take() {
-            let mut renderer = self.render_state.renderer.write();
-            renderer.free_texture(&viewport.result.id);
-            if let Some(source) = viewport.source { renderer.free_texture(&source.id); }
-        }
-        self.canvas.viewport_key = None;
+    fn free_viewport_textures(&self, viewport: Viewport) {
+        let mut renderer = self.render_state.renderer.write();
+        renderer.free_texture(&viewport.result.id);
+        if let Some(source) = viewport.source { renderer.free_texture(&source.id); }
     }
 
     /// Only the visible original-pixel bounds are composited; the full source stays on the GPU.
     fn canvas_viewport(&mut self, ui: &egui::Ui, rect: Rect, area: Rect, show_source: bool) -> Option<Rect> {
-        let source = self.source_preview.as_ref()?;
-        let pic = self.picture.as_ref()?;
-        let width = pic.width;
-        let height = pic.height;
-        let host_depth = pic.depth;
-        let magnified = self.canvas.zoom > source.width() as f32 / width as f32;
+        let doc = self.doc.as_ref()?;
+        let (width, height, host_depth) = (doc.meta.width, doc.meta.height, doc.meta.depth);
+        let magnified = self.canvas.zoom > doc.source_preview.width() as f32 / width as f32;
         if !magnified {
             self.refiner.cancel();
-            if self.canvas.magnified {
-                self.clear_viewport();
-                if let Some(document) = self.renderer.as_mut() { document.drop_refine(); }
+            if let MagnificationState::Magnified { viewport, .. } =
+                std::mem::replace(&mut self.canvas.magnification, MagnificationState::Unmagnified)
+            {
+                if let Some(viewport) = viewport { self.free_viewport_textures(viewport); }
+                if let Some(doc) = self.doc.as_mut() { doc.renderer.drop_refine(); }
                 self.trim_idle();
             }
-            self.canvas.magnified = false;
-            self.canvas.refine = RefineState::Idle;
             return None;
         }
-        if !self.canvas.magnified {
+        if matches!(self.canvas.magnification, MagnificationState::Unmagnified) {
             self.canvas.last_interaction = Instant::now();
+            self.canvas.magnification = MagnificationState::Magnified {
+                viewport: None,
+                key: None,
+                refine: RefineState::Idle,
+            };
         }
-        self.canvas.magnified = true;
         let clipped = rect.intersect(area);
         if !clipped.is_positive() { return None; }
         let region = visible_region(rect, clipped, width, height);
         let native = self.canvas.zoom >= 1.0;
-        let mut key = [region.x, region.y, region.w, region.h, 0, 0,
-            self.canvas.zoom.to_bits(), self.export_depth as u32, self.glow_only as u32, 0,
-            rect.min.x.to_bits(), rect.min.y.to_bits(), show_source as u32];
-        if self.canvas.viewport_key.is_some_and(|previous| previous[..4] != key[..4]
-            || previous[6..9] != key[6..9] || previous[10..] != key[10..])
-            || self.dirty || ui.input(|i| i.pointer.any_down()) {
+        let interaction = InteractionKey {
+            region: (region.x, region.y, region.w, region.h),
+            zoom_bits: self.canvas.zoom.to_bits(),
+            export_depth: self.export_depth,
+            glow_only: self.glow_only,
+            rect_min_bits: [rect.min.x.to_bits(), rect.min.y.to_bits()],
+            show_source,
+        };
+        let previous_key = match &self.canvas.magnification {
+            MagnificationState::Magnified { key, .. } => *key,
+            MagnificationState::Unmagnified => None,
+        };
+        if previous_key.is_some_and(|prev| prev.interaction != interaction)
+            || self.render_need.is_dirty()
+            || ui.input(|i| i.pointer.any_down())
+        {
             self.canvas.last_interaction = Instant::now();
         }
         let flags = self.flags();
-        let mut request = crate::preview_request(flags, self.selected, self.solo_layer);
+        let selected_id = self.layers.selected_id();
+        let mut request = crate::preview_request(flags, selected_id, self.solo_layer);
         if self.glow_only {
             request.want_composite = false;
             request.want_glow_composite = true;
         }
         let hover = self.hover_params.as_ref().map(|params| {
-            let mut settings = self.layers[self.selected_index()].settings.clone();
+            let mut settings = self.layers.selected().settings.clone();
             settings.params = params.clone();
             settings
         });
@@ -163,31 +214,34 @@ impl App {
             settings: hover.as_ref().filter(|settings| settings.id == layer.settings.id).unwrap_or(&layer.settings),
             mask: layer.mask.gpu_image(), mask_generation: layer.mask.generation(),
         }).collect();
-        let document = self.renderer.as_mut()?;
+        let document = &mut self.doc.as_mut()?.renderer;
         if let Some(glow) = self.refiner.poll() {
             document.accept_refine(glow, &inputs, &flags);
         }
         if self.refiner.ticket().is_some_and(|ticket| !document.refine_current(ticket, &inputs, &flags)) {
             self.refiner.cancel();
         }
-        self.canvas.refine = document.refine_state(&inputs, &flags);
+        let refine_state = document.refine_state(&inputs, &flags);
         let elapsed = self.canvas.last_interaction.elapsed();
-        if !self.dirty && !self.busy && self.hover_params.is_none() && elapsed >= Duration::from_millis(500)
-            && !matches!(self.canvas.refine, RefineState::Ready) {
-            if !self.refiner.busy() && !self.refiner.stopped() {
-                if let Some(job) = document.refine_job(&inputs, &flags) { self.refiner.start(job); }
+        if !self.render_need.is_dirty() && !self.busy && self.hover_params.is_none()
+            && elapsed >= Duration::from_millis(500)
+            && !matches!(refine_state, RefineState::Ready)
+        {
+            if let Some(slot) = self.refiner.idle_slot()
+                && let Some(job) = document.refine_job(&inputs, &flags)
+            {
+                slot.start(job);
             }
         } else if elapsed < Duration::from_millis(500) {
             ui.ctx().request_repaint_after(Duration::from_millis(500) - elapsed);
         }
-        key[9] = matches!(self.canvas.refine, RefineState::Ready) as u32;
-        let exact = native && key[9] != 0 && !flags.xray;
+        let refine_ready = matches!(refine_state, RefineState::Ready);
+        let exact = native && refine_ready && !flags.xray;
         let out_w = if exact { region.w } else { (region.w as f32 * self.canvas.zoom).ceil() as u32 }.max(1);
         let out_h = if exact { region.h } else { (region.h as f32 * self.canvas.zoom).ceil() as u32 }.max(1);
-        key[4] = out_w;
-        key[5] = out_h;
-        if self.canvas.viewport_key != Some(key) {
-            let depth = [Depth::Eight, Depth::Sixteen, Depth::Float][self.export_depth];
+        let key = ViewportKey { interaction, out_size: [out_w, out_h], refine_ready };
+        if previous_key != Some(key) {
+            let depth = crate::sample_to_gpu_depth(self.export_depth);
             let (image, quality) = document.render_region(&inputs, &request, region, out_w, out_h, depth);
             let display = if matches!(quality, RegionQuality::Exact) && depth != Depth::Eight {
                 self.gpu.convert_depth(&image, depth, Depth::Eight)
@@ -197,16 +251,16 @@ impl App {
                     origin_x: region.x as f64, origin_y: region.y as f64,
                     src_per_dst: region.w as f64 / out_w as f64,
                 }, out_w, out_h, if exact { Filter::Nearest } else { Filter::Bilinear });
-                let from = match host_depth {
-                    crate::SampleDepth::F32 => Depth::Float,
-                    crate::SampleDepth::U16 => Depth::Sixteen,
-                    _ => Depth::Eight,
-                };
+                let from = crate::sample_to_gpu_depth(host_depth);
                 if from != Depth::Eight {
                     self.gpu.convert_depth(&original, from, Depth::Eight)
                 } else { original }
             });
-            let (old_result, old_source) = self.canvas.viewport.take()
+            let old_viewport = match &mut self.canvas.magnification {
+                MagnificationState::Magnified { viewport, .. } => viewport.take(),
+                MagnificationState::Unmagnified => None,
+            };
+            let (old_result, old_source) = old_viewport
                 .map(|viewport| (Some(viewport.result), viewport.source)).unwrap_or_default();
             let result = self.viewport_texture(&display, "Moya viewport result", old_result);
             let source = match original {
@@ -214,10 +268,17 @@ impl App {
                 None => old_source,
             };
             self.gpu.flush();
-            self.canvas.viewport = Some(Viewport {
-                result, source, quality: if exact { quality } else { RegionQuality::Preview },
-            });
-            self.canvas.viewport_key = Some(key);
+            self.canvas.magnification = MagnificationState::Magnified {
+                viewport: Some(Viewport {
+                    result,
+                    source,
+                    quality: if exact { quality } else { RegionQuality::Preview },
+                }),
+                key: Some(key),
+                refine: refine_state,
+            };
+        } else if let MagnificationState::Magnified { refine, .. } = &mut self.canvas.magnification {
+            *refine = refine_state;
         }
         Some(Rect::from_min_size(
             rect.min + egui::vec2(region.x as f32 / width as f32 * rect.width(),
@@ -231,7 +292,8 @@ impl App {
         if !self.canvas.source_dirty {
             return;
         }
-        let Some(image) = self.source_preview.as_ref() else { return };
+        let Some(doc) = self.doc.as_ref() else { return };
+        let image = &doc.source_preview;
         let size = [image.width(), image.height()];
         if self.canvas.source.as_ref().is_none_or(|p| p.size != size) {
             if let Some(old) = self.canvas.source.take() {
@@ -259,18 +321,20 @@ impl App {
     }
 
     pub(super) fn canvas_ui(&mut self, ui: &mut egui::Ui) {
-        let index = self.selected_index();
-        if self.canvas.stroke_layer.is_some_and(|id| id != self.selected) {
-            if let Some(layer) = self.layers.iter_mut().find(|layer| Some(layer.settings.id) == self.canvas.stroke_layer) {
+        let selected_id = self.layers.selected_id();
+        let index = self.layers.selected_index();
+        if let CanvasGesture::BrushStroke { layer_id } = self.canvas.gesture
+            && layer_id != selected_id
+        {
+            if let Some(layer) = self.layers.get_mut(layer_id) {
                 layer.mask.end_stroke();
             }
-            self.canvas.stroke_active = false;
-            self.canvas.stroke_layer = None;
+            self.canvas.gesture = CanvasGesture::Idle;
         }
         let (area, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         let painter = ui.painter().with_clip_rect(area);
         painter.rect_filled(area, 0.0, Color32::from_gray(22));
-        if self.preview.is_none() {
+        if self.preview.is_none() || self.doc.is_none() {
             let hovered = ui.input(|i| !i.raw.hovered_files.is_empty());
             let zone = area.shrink(36.0);
             painter.rect_filled(zone, 12.0, Color32::from_gray(if hovered { 42 } else { 26 }));
@@ -288,8 +352,8 @@ impl App {
             return;
         }
         self.canvas_source();
-        let pic = self.picture.as_ref().unwrap();
-        let pixels = Vec2::new(pic.width as f32, pic.height as f32);
+        let meta = &self.doc.as_ref().unwrap().meta;
+        let pixels = Vec2::new(meta.width as f32, meta.height as f32);
         let native = pixels / ui.ctx().pixels_per_point();
         let fit = (area.width() / native.x).min(area.height() / native.y);
         let keyboard = !ui.ctx().egui_wants_keyboard_input();
@@ -312,9 +376,10 @@ impl App {
             }
         }
         let painting = self.layers[index].mask.tool != Tool::None;
+        let picking_center = matches!(self.canvas.gesture, CanvasGesture::PickRaysCenter);
         let original = keyboard && ui.input(|i| i.key_down(egui::Key::Space));
         if keyboard && ui.input(|i| i.key_pressed(egui::Key::F))
-            || response.double_clicked() && !painting && !self.set_center
+            || response.double_clicked() && !painting && !picking_center
         {
             self.canvas.fit = true;
             self.canvas.pan = Vec2::ZERO;
@@ -355,7 +420,7 @@ impl App {
             }
         }
         let center = rect.min + rect.size() * Vec2::from(self.layers[index].settings.params.rays_center);
-        let rays = (!painting && (self.layers[index].settings.params.rays_on || self.set_center)).then(|| ui.interact(
+        let rays = (!painting && (self.layers[index].settings.params.rays_on || picking_center)).then(|| ui.interact(
             Rect::from_center_size(center, Vec2::splat(26.0)).intersect(area),
             ui.scope_id().with("rays center"), egui::Sense::drag()));
         if let Some(handle) = &rays {
@@ -363,31 +428,36 @@ impl App {
             if handle.dragged() {
                 if let Some(pos) = handle.interact_pointer_pos() {
                     self.layers[index].settings.params.rays_center = normalized_position(rect, pos);
-                    self.dirty = true;
+                    self.mark_render_dirty();
                 }
             }
         }
         let dragging_handle = divider.as_ref().is_some_and(|r| r.dragged() || r.is_pointer_button_down_on())
             || rays.as_ref().is_some_and(|r| r.dragged() || r.is_pointer_button_down_on());
         if !dragging_handle && (response.dragged_by(egui::PointerButton::Middle)
-            || response.dragged_by(egui::PointerButton::Primary) && !painting && !self.set_center)
+            || response.dragged_by(egui::PointerButton::Primary) && !painting && !picking_center)
         {
             self.canvas.pan += response.drag_delta();
             rect = Rect::from_center_size(area.center() + self.canvas.pan, native * self.canvas.zoom);
         }
         let clipped = rect.intersect(area);
-        let cell = 16.0;
-        for y in 0..(clipped.height() / cell).ceil() as usize {
-            for x in 0..(clipped.width() / cell).ceil() as usize {
-                painter.rect_filled(Rect::from_min_size(clipped.min + Vec2::new(x as f32 * cell, y as f32 * cell),
-                    Vec2::splat(cell)).intersect(clipped), 0.0,
-                    Color32::from_gray(if (x + y) % 2 == 0 { 50 } else { 65 }));
-            }
+        let needs_checker = self.doc.as_ref().is_some_and(|d| d.meta.has_alpha)
+            || self.solo
+            || self.glow_only
+            || self.xray;
+        if needs_checker && clipped.is_positive() {
+            // Single 4-vertex repeating quad (2×2 texels = 32×32 pt period = 16×16 pt cells).
+            let checker_uv = Rect::from_min_max(Pos2::ZERO, egui::pos2(clipped.width() / 32.0, clipped.height() / 32.0));
+            painter.image(self.checker.id(), clipped, checker_uv, Color32::WHITE);
         }
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         let viewport_rect = self.canvas_viewport(ui, rect, area, original || self.canvas.split);
+        let active_viewport = match &self.canvas.magnification {
+            MagnificationState::Magnified { viewport, .. } => viewport.as_ref(),
+            MagnificationState::Unmagnified => None,
+        };
         let (result_id, source_id, image_rect) = if let Some((viewport, draw_rect)) =
-            self.canvas.viewport.as_ref().zip(viewport_rect) {
+            active_viewport.zip(viewport_rect) {
             (viewport.result.id, viewport.source.as_ref().map_or(viewport.result.id, |source| source.id), draw_rect)
         } else {
             (self.preview.as_ref().unwrap().id,
@@ -410,14 +480,14 @@ impl App {
             if let Some(texture) = self.layers[index].mask.overlay_texture() { painter.image(texture.id(), rect, uv, Color32::WHITE); }
         }
         let position = response.interact_pointer_pos().filter(|p| rect.contains(*p));
-        if !painting && self.set_center && response.clicked() {
+        if !painting && picking_center && response.clicked() {
             if let Some(pos) = position {
                 self.layers[index].settings.params.rays_center = normalized_position(rect, pos);
-                self.set_center = false;
-                self.dirty = true;
+                self.canvas.gesture = CanvasGesture::Idle;
+                self.mark_render_dirty();
             }
         }
-        if !painting && (self.layers[index].settings.params.rays_on || self.set_center) {
+        if !painting && (self.layers[index].settings.params.rays_on || matches!(self.canvas.gesture, CanvasGesture::PickRaysCenter)) {
             let p = rect.min + rect.size() * Vec2::from(self.layers[index].settings.params.rays_center);
             let stroke = egui::Stroke::new(1.5, Color32::YELLOW);
             painter.circle_stroke(p, 7.0, stroke);
@@ -427,8 +497,10 @@ impl App {
         }
         let primary_down = ui.input(|i| i.pointer.primary_down());
         let gradient = self.layers[index].mask.tool == Tool::Gradient;
-        if self.canvas.gradient_drag.is_some_and(|(_, _, id)| id != self.selected) || !gradient {
-            self.canvas.gradient_drag = None;
+        if let CanvasGesture::GradientDrag { layer_id, .. } = self.canvas.gesture
+            && (layer_id != selected_id || !gradient)
+        {
+            self.canvas.gesture = CanvasGesture::Idle;
         }
         if gradient && !dragging_handle {
             let pointer = ui.input(|i| i.pointer.interact_pos());
@@ -436,12 +508,13 @@ impl App {
                 let xy = [(pos.x - rect.left()) / rect.width() * pixels.x,
                     (pos.y - rect.top()) / rect.height() * pixels.y];
                 if primary_down && response.is_pointer_button_down_on() && rect.contains(pos)
-                    && self.canvas.gradient_drag.is_none() {
-                    self.canvas.gradient_drag = Some((xy, xy, self.selected));
+                    && !matches!(self.canvas.gesture, CanvasGesture::GradientDrag { .. })
+                {
+                    self.canvas.gesture = CanvasGesture::GradientDrag { layer_id: selected_id, start: xy, end: xy };
                 }
-                if let Some((_, end, _)) = &mut self.canvas.gradient_drag { *end = xy; }
+                if let CanvasGesture::GradientDrag { end, .. } = &mut self.canvas.gesture { *end = xy; }
             }
-            if let Some((start, end, _)) = self.canvas.gradient_drag {
+            if let CanvasGesture::GradientDrag { start, end, .. } = self.canvas.gesture {
                 let screen = |p: [f32; 2]| rect.min + egui::vec2(p[0] / pixels.x * rect.width(), p[1] / pixels.y * rect.height());
                 let a = screen(start);
                 let b = screen(end);
@@ -456,7 +529,7 @@ impl App {
                 }
                 if !primary_down {
                     self.layers[index].mask.apply_gradient(start, end);
-                    self.canvas.gradient_drag = None;
+                    self.canvas.gesture = CanvasGesture::Idle;
                 }
             }
             response.clone().on_hover_cursor(egui::CursorIcon::Crosshair);
@@ -464,19 +537,19 @@ impl App {
         let erase = self.layers[index].mask.tool == Tool::Eraser || ui.input(|i| i.modifiers.alt);
         if painting && !gradient && !dragging_handle {
             let pointer = ui.input(|i| i.pointer.interact_pos());
-            let start = !self.canvas.stroke_active && response.is_pointer_button_down_on()
+            let stroke_active = matches!(self.canvas.gesture, CanvasGesture::BrushStroke { .. });
+            let start = !stroke_active && response.is_pointer_button_down_on()
                 && primary_down && pointer.is_some_and(|p| rect.contains(p));
-            if start || self.canvas.stroke_active {
+            if start || stroke_active {
                 self.layers[index].mask.begin_stroke(erase);
-                self.canvas.stroke_active = true;
-                self.canvas.stroke_layer = Some(self.selected);
+                self.canvas.gesture = CanvasGesture::BrushStroke { layer_id: selected_id };
                 if let Some(pos) = pointer {
                     self.layers[index].mask.stroke_to([
                         (pos.x - rect.left()) / rect.width() * pixels.x,
                         (pos.y - rect.top()) / rect.height() * pixels.y,
                     ]);
                 }
-            } else if !self.canvas.stroke_active && response.clicked() {
+            } else if !stroke_active && response.clicked() {
                 if let Some(pos) = position {
                     self.layers[index].mask.begin_stroke(erase);
                     let uv = normalized_position(rect, pos);
@@ -485,10 +558,13 @@ impl App {
                 }
             }
         }
-        if self.canvas.stroke_active && (!primary_down || !painting || gradient) {
-            self.layers[index].mask.end_stroke();
-            self.canvas.stroke_active = false;
-            self.canvas.stroke_layer = None;
+        if let CanvasGesture::BrushStroke { layer_id } = self.canvas.gesture
+            && (!primary_down || !painting || gradient)
+        {
+            if let Some(layer) = self.layers.get_mut(layer_id) {
+                layer.mask.end_stroke();
+            }
+            self.canvas.gesture = CanvasGesture::Idle;
         }
         if painting && !gradient {
             if let Some(pos) = ui.input(|i| i.pointer.hover_pos()).filter(|p| area.contains(*p)) {
@@ -532,30 +608,32 @@ impl App {
         });
         let chip = Rect::from_min_size(area.right_top() + Vec2::new(-150.0, 12.0), Vec2::new(138.0, 28.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(chip).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
-                    // (label, tooltip, colour): grey Preview, amber Refining, green Exact.
-                    let preview = Color32::from_gray(150);
-                    let (label, explanation, color) = if self.canvas.magnified {
-                        let refining = match self.canvas.refine {
-                            RefineState::Pending { done, total } => Some((done, total)),
-                            RefineState::Idle if self.refiner.busy() =>
-                                Some((0, self.layers.iter().filter(|layer| layer.settings.visible).count())),
-                            _ => None,
-                        }.filter(|_| self.canvas.last_interaction.elapsed() >= Duration::from_millis(500));
-                        match refining {
-                            Some((done, total)) =>
-                                (format!("Refining {done}/{total}"), "Computing export-quality glows in the background, one layer at a time. Editing cancels the layer in progress.", Color32::from_rgb(232, 166, 74)),
-                            _ if self.canvas.viewport.as_ref().is_some_and(|v| matches!(v.quality, RegionQuality::Exact)) =>
-                                ("Exact".into(), "Native image pixels, export-quality glows and the selected export depth: identical to the export. Nearest-neighbour display.", Color32::from_rgb(92, 196, 137)),
-                            _ => ("Preview".into(), "Full-resolution source with Draft glows. After a short pause, glows refine to export quality; 100% or above shows exact export pixels.", preview),
-                        }
-                    } else {
-                        ("Preview".into(), "Draft preview at fit scale. Zoom in for full-resolution source detail and automatic glow refinement.", preview)
-                    };
-                    let text = egui::RichText::new(label).size(11.0).color(color);
-                    egui::Frame::new().stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.7))).corner_radius(8.0)
-                        .inner_margin(egui::Margin::symmetric(7, 1))
-                        .show(ui, |ui| { ui.label(text); })
-                        .response.on_hover_text(explanation);
+            // (label, tooltip, colour): grey Preview, amber Refining, green Exact.
+            let preview = Color32::from_gray(150);
+            let (label, explanation, color) = match &self.canvas.magnification {
+                MagnificationState::Magnified { viewport, refine, .. } => {
+                    let refining = match *refine {
+                        RefineState::Pending { done, total } => Some((done, total)),
+                        RefineState::Idle if self.refiner.busy() =>
+                            Some((0, self.layers.iter().filter(|layer| layer.settings.visible).count())),
+                        _ => None,
+                    }.filter(|_| self.canvas.last_interaction.elapsed() >= Duration::from_millis(500));
+                    match refining {
+                        Some((done, total)) =>
+                            (format!("Refining {done}/{total}"), "Computing export-quality glows in the background, one layer at a time. Editing cancels the layer in progress.", Color32::from_rgb(232, 166, 74)),
+                        _ if viewport.as_ref().is_some_and(|v| matches!(v.quality, RegionQuality::Exact)) =>
+                            ("Exact".into(), "Native image pixels, export-quality glows and the selected export depth: identical to the export. Nearest-neighbour display.", Color32::from_rgb(92, 196, 137)),
+                        _ => ("Preview".into(), "Full-resolution source with Draft glows. After a short pause, glows refine to export quality; 100% or above shows exact export pixels.", preview),
+                    }
+                }
+                MagnificationState::Unmagnified =>
+                    ("Preview".into(), "Draft preview at fit scale. Zoom in for full-resolution source detail and automatic glow refinement.", preview),
+            };
+            let text = egui::RichText::new(label).size(11.0).color(color);
+            egui::Frame::new().stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.7))).corner_radius(8.0)
+                .inner_margin(egui::Margin::symmetric(7, 1))
+                .show(ui, |ui| { ui.label(text); })
+                .response.on_hover_text(explanation);
         });
     }
 }
@@ -593,7 +671,6 @@ mod tests {
         let full = visible_region(rect, rect, 1000, 500);
         assert_eq!((full.x, full.y, full.w, full.h), (0, 0, 1000, 500));
     }
-
 
     #[test]
     fn brush_shortcuts_scale_size_and_clamp_hardness() {

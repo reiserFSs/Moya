@@ -70,13 +70,16 @@ fn mask_rect_writes_match_a_full_upload() {
     let (w, h) = (37, 23);
     let mut c = codes(w, h);
     let image = gpu.mask_zeros(w, h);
+    let strided = gpu.mask_zeros(w, h);
     let mut expected = vec![0u16; (w * h) as usize];
     for (x0, y0, rw, rh) in [(3u32, 5u32, 9u32, 4u32), (0, 0, w, h), (30, 20, 7, 3)] {
         let mut patch = Vec::new();
         for y in y0..y0 + rh { patch.extend_from_slice(&c[(y * w + x0) as usize..(y * w + x0 + rw) as usize]); }
         gpu.write_mask_region(&image, x0, y0, rw, rh, &patch);
+        gpu.write_mask_subrect(&strided, x0, y0, rw, rh, &c, w);
         for y in y0..y0 + rh { for x in x0..x0 + rw { expected[(y * w + x) as usize] = c[(y * w + x) as usize]; } }
         assert_eq!(gpu.download_gray_u16(&image), expected);
+        assert_eq!(gpu.download_gray_u16(&strided), expected, "strided subrect must match packed region bitwise");
         for v in &mut c { *v = v.wrapping_mul(31).wrapping_add(7); }
     }
 }

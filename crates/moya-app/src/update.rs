@@ -26,12 +26,16 @@ struct Available {
 #[derive(Debug, PartialEq)]
 enum Line { Heading(String), Bullet(String), Text(String), Gap }
 
+enum CheckState {
+    Idle,
+    Checking(mpsc::Receiver<Option<Available>>),
+    Available { release: Available, dialog_open: bool },
+}
+
 pub struct Updates {
     pub enabled: bool,
     last_check: Option<u64>,
-    receiver: Option<mpsc::Receiver<Option<Available>>>,
-    available: Option<Available>,
-    dialog_open: bool,
+    state: CheckState,
 }
 
 fn version(text: &str) -> Option<(u64, u64, u64)> {
@@ -98,7 +102,7 @@ impl Updates {
         let enabled = storage.and_then(|s| s.get_string(SETTINGS)).is_none_or(|s| s != "false");
         let mut last_check = storage.and_then(|s| s.get_string(LAST_CHECK)).and_then(|s| s.parse().ok());
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        let receiver = if due(enabled, last_check, now) {
+        let state = if due(enabled, last_check, now) {
             last_check = Some(now);
             let (tx, rx) = mpsc::channel();
             std::thread::spawn(move || {
@@ -117,9 +121,9 @@ impl Updates {
                 let _ = tx.send(result);
                 ctx.request_repaint();
             });
-            Some(rx)
-        } else { None };
-        Self { enabled, last_check, receiver, available: None, dialog_open: false }
+            CheckState::Checking(rx)
+        } else { CheckState::Idle };
+        Self { enabled, last_check, state }
     }
 
     pub fn save(&self, storage: &mut dyn eframe::Storage) {
@@ -130,20 +134,20 @@ impl Updates {
     }
 
     pub fn note(&mut self, ui: &mut egui::Ui) {
-        if let Some(receiver) = &self.receiver {
+        if let CheckState::Checking(receiver) = &self.state {
             match receiver.try_recv() {
-                Ok(result) => { self.available = result; self.receiver = None; }
-                Err(mpsc::TryRecvError::Disconnected) => self.receiver = None,
+                Ok(Some(release)) => self.state = CheckState::Available { release, dialog_open: false },
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => self.state = CheckState::Idle,
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
         if !self.enabled { return; }
-        let Some(available) = &self.available else { return };
+        let CheckState::Available { release: available, dialog_open } = &mut self.state else { return };
         ui.separator();
         if ui.small_button(format!("Moya {} available", available.version)).on_hover_text("Show what's new").clicked() {
-            self.dialog_open = true;
+            *dialog_open = true;
         }
-        if !self.dialog_open { return; }
+        if !*dialog_open { return; }
         let url = format!("https://github.com/reiserFSs/Moya/releases/tag/v{}", available.version);
         let mut close = false;
         let modal = egui::Modal::new(egui::Id::unique("moya.update_notes")).show(ui.ctx(), |ui| {
@@ -171,7 +175,7 @@ impl Updates {
                 if ui.button("Close").clicked() { close = true; }
             });
         });
-        if close || modal.should_close() { self.dialog_open = false; }
+        if close || modal.should_close() { *dialog_open = false; }
     }
 }
 

@@ -93,15 +93,20 @@ async function checkGroupTargets() {
     const child = { id: 3 }, nested = { id: 2, layers: [child] }, group = { id: 1, layers: [nested] };
     const doc = { id: 10, layers: [group, { id: 4 }] };
     const requested = [];
-    action.batchPlay = async commands => commands.map(command => {
-      const id = command._target[1]._id;
-      requested.push(id);
-      return { XMPMetadataAsUTF8: id === 1 || id === 4 ? packet : "" };
-    });
+    let batchCalls = 0;
+    action.batchPlay = async commands => {
+      batchCalls++;
+      return commands.map(command => {
+        const id = command._target[1]._id;
+        requested.push(id);
+        return { XMPMetadataAsUTF8: id === 1 || id === 4 ? packet : "" };
+      });
+    };
     const target = await reeditTarget(doc, child);
-    if (target.layer !== group || requested.join(",") !== "3,2,1" || target.stored.project !== project) throw new Error("Child did not resolve to Moya group");
+    if (target.layer !== group || batchCalls !== 1 || requested.join(",") !== "3,2,1" || target.stored.project !== project) throw new Error("Child did not resolve to Moya group in one batch");
     requested.length = 0;
-    if ((await reeditTarget(doc, group)).layer !== group || requested.join(",") !== "1") throw new Error("Selected group did not resolve");
+    batchCalls = 0;
+    if ((await reeditTarget(doc, group)).layer !== group || batchCalls !== 1 || requested.join(",") !== "1") throw new Error("Selected group did not resolve");
     if ((await reeditTarget(doc, doc.layers[1])).layer.id !== 4) throw new Error("Composite metadata did not resolve");
     action.batchPlay = async () => [{ XMPMetadataAsUTF8: "" }];
     try { await reeditTarget(doc, child); throw new Error("Unmarked group accepted"); }
@@ -134,15 +139,41 @@ async function checkGroupPlacement() {
 async function checkProjectCleanup() {
   await vm.runInContext(`(async () => {
     const original = fs.getEntryWithUrl, deleted = [];
-    fs.getEntryWithUrl = async url => ({ async delete() { deleted.push(url); } });
+    let inFlight = 0, maxInFlight = 0;
+    const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+    fs.getEntryWithUrl = async url => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await tick();
+      return { async delete() { await tick(); deleted.push(url); inFlight--; } };
+    };
+    const originalModal = core.executeAsModal, originalDocs = app.documents;
     try {
-      const current = { source: "/tmp/session.tif", projectPath: "/tmp/session.input.moya", document: { depth: 16 }, returnMode: "layers", resultPaths: ["/tmp/session.moya-layer-1.tif", "/tmp/session.moya-layer-2.tif"] };
+      const current = { source: "/tmp/session.tif", projectPath: "/tmp/session.input.moya", document: { id: 10, depth: 16 }, layerId: 5, wasVisible: true, returnMode: "layers", resultPaths: ["/tmp/session.moya-layer-1.tif", "/tmp/session.moya-layer-2.tif"] };
       placementPlan(result, current);
       await cleanFiles(current);
+      if (maxInFlight !== 6) throw new Error("Temporary file cleanup ran sequentially instead of concurrently: " + maxInFlight);
       for (const suffix of [".tif", ".input.moya", ".moya", ".moya.tif", ".moya-layer-1.tif", ".moya-layer-2.tif"]) {
         if (deleted.filter(path => path === "file:/tmp/session" + suffix).length !== 1) throw new Error("Missing or repeated temporary cleanup: " + suffix);
       }
-    } finally { fs.getEntryWithUrl = original; }
+      deleted.length = 0;
+      let modalActive = false, overlappedRestore = false;
+      const targetLayer = { id: 5, visible: false };
+      app.documents = [{ id: 10, layers: [targetLayer] }];
+      core.executeAsModal = async fn => { modalActive = true; await tick(); await fn(); modalActive = false; };
+      fs.getEntryWithUrl = async url => {
+        if (modalActive) overlappedRestore = true;
+        await tick();
+        return { async delete() { deleted.push(url); } };
+      };
+      session = current;
+      await cancel(current);
+      if (!overlappedRestore || !targetLayer.visible || session !== null || deleted.length !== 6) throw new Error("Cancel did not overlap layer restore and file cleanup");
+    } finally {
+      fs.getEntryWithUrl = original;
+      core.executeAsModal = originalModal;
+      app.documents = originalDocs;
+    }
   })()`, context);
 }
 async function checkGroupDeletion() {
@@ -170,7 +201,7 @@ for (const [text, digest] of [
 ]) assert.equal(vm.runInContext(`sha256(${JSON.stringify(text)})`, context), digest);
 const manifest = JSON.parse(fs.readFileSync(`${__dirname}/manifest.json`, "utf8"));
 assert.equal(manifest.id, "local.moya.bridge");
-assert.equal(manifest.version, "1.1.2");
+assert.equal(manifest.version, "1.1.3");
 assert.deepEqual(manifest.requiredPermissions.launchProcess.extensions, ["", ".app", ".exe"]);
 assert.deepEqual(manifest.requiredPermissions.network.domains, ["ws://127.0.0.1:47811", "ws://localhost/"]);
 assert.equal(manifest.entrypoints.filter(entry => entry.type === "command").length, 2);
@@ -275,6 +306,95 @@ async function checkWindowsPaths() {
     assert.deepEqual(requestedPaths.splice(0), []);
   }
 }
-checkGroupTargets().then(checkGroupPlacement).then(checkGroupDeletion).then(checkProjectCleanup).then(checkAppPaths).then(() => checkServerProof()).then(checkWindowsPaths)
+async function checkParallelHotPaths() {
+  const target = createContext();
+  await vm.runInContext(`(async () => {
+    const zip = new Uint8Array([80, 75, 3, 4, 1, 2, 3, 4]);
+    const packet = metadataPacket(encodeProject(zip.buffer));
+    const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+    constants.BitsPerChannelType = { SIXTEEN: 16 };
+    constants.DocumentMode = { RGB: "rgb" };
+    constants.ChangeMode = { RGB: "rgb" };
+    constants.BlendMode = { SCREEN: "screen", LINEARDODGE: "linearDodge", LIGHTEN: "lighten", NORMAL: "normal" };
+    constants.ElementPlacement = { PLACEINSIDE: "placeInside", PLACEBEFORE: "placeBefore" };
+    storage.formats = { binary: "binary" };
+
+    // 1. receive(): resolves project read and all layer entries concurrently before executeAsModal.
+    let fsInFlight = 0, maxFsBeforeModal = 0, fsDuringModal = 0, phase = "before";
+    fs.getEntryWithUrl = async url => {
+      if (phase === "before") { fsInFlight++; maxFsBeforeModal = Math.max(maxFsBeforeModal, fsInFlight); }
+      else if (phase === "modal") fsDuringModal++;
+      await tick();
+      if (phase === "before") fsInFlight--;
+      return {
+        url,
+        async read() { await tick(); return zip.buffer; },
+        async delete() {},
+      };
+    };
+    const group = { id: 99, layers: [], async move() {} };
+    app.documents = [{ id: 10, width: 32, height: 24, bitsPerChannel: 16, layers: [{ id: 1 }], async createLayerGroup() { return group; } }];
+    app.open = async entry => ({
+      id: 200, width: 32, height: 24, bitsPerChannel: 16,
+      layers: [{ async duplicate() {
+        return { id: entry.url.endsWith("1.tif") ? 11 : 12, async move(rel, place) {
+          const i = group.layers.indexOf(this); if (i !== -1) group.layers.splice(i, 1);
+          if (place === "placeInside") group.layers.push(this);
+          else group.layers.splice(group.layers.indexOf(rel), 0, this);
+        } };
+      } }],
+      async closeWithoutSaving() {},
+    });
+    action.batchPlay = async commands => commands.map(() => ({}));
+    core.executeAsModal = async fn => {
+      phase = "modal";
+      try { return await fn({ hostControl: { async suspendHistory() { return 1; }, async registerAutoCloseDocument() {}, async resumeHistory() {} } }); }
+      finally { phase = "after"; }
+    };
+    session = { id: "s1", source: "/tmp/s.tif", projectPath: null, document: { id: 10, depth: 16, width: 32, height: 24 }, returnMode: "layers" };
+    await receive({
+      id: "s1", type: "result", depth: 16, returnMode: "layers", groupName: "Moya",
+      projectPath: "/tmp/s.moya", composite: null,
+      layers: [
+        { path: "/tmp/s.moya-layer-1.tif", name: "L1", blend: "screen", opacity: 100, visible: true },
+        { path: "/tmp/s.moya-layer-2.tif", name: "L2", blend: "lighten", opacity: 80, visible: true },
+      ],
+    });
+    if (maxFsBeforeModal !== 3 || fsDuringModal !== 0) throw new Error("receive() did not resolve project and layer files concurrently before modal");
+    if (session !== null) throw new Error("receive() did not clear placed session");
+
+    // 2. edit(true): overlaps .input.moya write with Photoshop duplicate/export inside executeAsModal.
+    let duplicateInFlight = false, overlappedWrite = false, wroteBytes = null;
+    socket = { readyState: 1, send() {} };
+    fs.createSessionToken = entry => entry.nativePath;
+    fs.getTemporaryFolder = async () => ({
+      async createFile(name) {
+        await tick();
+        return {
+          nativePath: "/tmp/" + name,
+          async write(data) {
+            if (duplicateInFlight) overlappedWrite = true;
+            await tick();
+            wroteBytes = new Uint8Array(data);
+          },
+        };
+      },
+    });
+    const moyaLayer = { id: 7, visible: true };
+    const activeDoc = {
+      id: 10, name: "Doc", bitsPerChannel: 16, width: 32, height: 24,
+      layers: [moyaLayer], activeLayers: [moyaLayer],
+      async duplicate() { duplicateInFlight = true; await tick(); await tick(); duplicateInFlight = false; return { id: 11, mode: "rgb", async closeWithoutSaving() {} }; },
+    };
+    app.documents = [activeDoc];
+    app.activeDocument = activeDoc;
+    action.batchPlay = async commands => commands.map(cmd => cmd._obj === "get" ? { XMPMetadataAsUTF8: packet } : {});
+    await edit(true);
+    if (!overlappedWrite || !wroteBytes || wroteBytes.length !== zip.length || moyaLayer.visible !== false) {
+      throw new Error("edit(true) did not overlap .input.moya write with Photoshop export");
+    }
+  })()`, target);
+}
+checkGroupTargets().then(checkGroupPlacement).then(checkGroupDeletion).then(checkProjectCleanup).then(checkParallelHotPaths).then(checkAppPaths).then(() => checkServerProof()).then(checkWindowsPaths)
   .then(() => console.log("Moya plugin v2 project XMP, placement planning, group targeting, manifest, macOS/Windows paths and launch, SHA-256 and server proof checks passed"))
   .catch(error => { console.error(error); process.exitCode = 1; });

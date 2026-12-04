@@ -1,16 +1,40 @@
-use crate::{App, data, layers::Layer, mask::{Combine, MaskKind, MaskView, Tool}};
+use crate::{App, canvas::CanvasGesture, data, layers::{Layer, LayerStack}, mask::{Combine, MaskKind, MaskView, Tool}};
 use eframe::egui::{self, Color32};
 use moya_core::{presets::{self, Preset}, *};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ControlTab {
+    #[default]
+    Main,
+    Effects,
+    Mask,
+    Presets,
+}
+
+/// Mutually exclusive preset-row interaction state; replaces `rename: Option<...>` + `delete: Option<...>`.
+#[derive(Default)]
+enum PresetRowMode {
+    #[default]
+    Idle,
+    Renaming { index: usize, draft: String },
+    ConfirmDelete { index: usize },
+}
+
+/// Mutually exclusive layer-row interaction state; replaces `layer_rename` + `layer_drag`.
+#[derive(Default)]
+enum LayerListMode {
+    #[default]
+    Idle,
+    Renaming { id: u64, draft: String },
+    Dragging { id: u64 },
+}
+
 pub(crate) struct PanelState {
-    tab: usize,
+    tab: ControlTab,
     presets: Vec<Preset>,
     preset_name: String,
-    rename: Option<(usize, String)>,
-    delete: Option<usize>,
-    layer_rename: Option<(u64, String)>,
-    /// Layer id being dragged in the Layers list.
-    layer_drag: Option<u64>,
+    preset_mode: PresetRowMode,
+    layer_mode: LayerListMode,
     spectrum_mix: std::collections::HashMap<u64, f32>,
     preset_load_warning: Option<String>,
     preset_backup_pending: bool,
@@ -21,6 +45,48 @@ pub(crate) struct PanelState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Confirm { DeleteLayer(u64), ClearMask(u64) }
 
+/// Exhaustive UI widget IDs for sliders, eliminating synthetic slot numbers (`100..=107`, `200`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum UiSliderId {
+    Param(SliderId),
+    LayerOpacity,
+    BrushSize,
+    BrushHardness,
+    BrushOpacity,
+    OverlayOpacity,
+    LumLow,
+    LumHigh,
+    Feather,
+    Grow,
+}
+
+#[derive(Clone, Copy)]
+struct RowSpec {
+    id: UiSliderId,
+    label: &'static str,
+    min: f32,
+    max: f32,
+    default: f32,
+    step: f32,
+    decimals: u8,
+    tooltip: &'static str,
+}
+
+impl From<SliderSpec> for RowSpec {
+    fn from(s: SliderSpec) -> Self {
+        Self {
+            id: UiSliderId::Param(s.id),
+            label: s.label,
+            min: s.min,
+            max: s.max,
+            default: s.default,
+            step: s.step,
+            decimals: s.decimals,
+            tooltip: s.tooltip,
+        }
+    }
+}
+
 impl PanelState {
     pub(crate) fn new(loaded: anyhow::Result<Vec<Preset>>) -> Self {
         let (presets, preset_load_warning) = match loaded {
@@ -30,28 +96,40 @@ impl PanelState {
             ))),
         };
         let preset_backup_pending = preset_load_warning.is_some();
-        Self { tab: 0, presets, preset_name: "My Preset".into(), rename: None, delete: None, layer_rename: None, layer_drag: None, spectrum_mix: Default::default(), preset_load_warning, preset_backup_pending, confirm: None }
+        Self {
+            tab: ControlTab::Main,
+            presets,
+            preset_name: "My Preset".into(),
+            preset_mode: PresetRowMode::Idle,
+            layer_mode: LayerListMode::Idle,
+            spectrum_mix: Default::default(),
+            preset_load_warning,
+            preset_backup_pending,
+            confirm: None,
+        }
     }
 
-    pub(crate) fn mask_tab_open(&self) -> bool { self.tab == 2 }
+    pub(crate) fn mask_tab_open(&self) -> bool { self.tab == ControlTab::Mask }
 }
 
 impl App {
     fn delete_layer(&mut self, id: u64) {
-        self.history.remove_layer(&mut self.layers, &mut self.selected, id);
+        self.history.remove_layer(&mut self.layers, id);
         if self.solo_layer == Some(id) { self.solo_layer = None; }
-        self.panels.layer_rename = None;
+        if matches!(self.panels.layer_mode, LayerListMode::Renaming { id: rid, .. } | LayerListMode::Dragging { id: rid } if rid == id) {
+            self.panels.layer_mode = LayerListMode::Idle;
+        }
     }
 
     /// Restores a layer's effect settings to defaults and turns its mask off (painted mask
     /// pixels are kept); also returns the preview to the plain live view. One undo step.
     fn reset_layer(&mut self, id: u64) {
-        let Some(index) = self.layers.iter().position(|layer| layer.settings.id == id) else { return };
+        let Some(layer) = self.layers.get_mut(id) else { return };
         self.status.clear();
         self.hover_params = None;
-        self.layers[index].settings.params = Params::default();
-        self.layers[index].mask.enabled = false;
-        self.layers[index].mask.tool = Tool::None;
+        layer.settings.params = Params::default();
+        layer.mask.enabled = false;
+        layer.mask.tool = Tool::None;
         self.xray = false;
         self.solo = false;
         self.auto_update = true;
@@ -62,7 +140,7 @@ impl App {
         let Some(confirm) = self.panels.confirm else { return; };
         let (title, text, action) = match confirm {
             Confirm::DeleteLayer(id) => {
-                let name = self.layers.iter().find(|l| l.settings.id == id).map(|l| l.settings.name.clone()).unwrap_or_default();
+                let name = self.layers.get(id).map(|l| l.settings.name.clone()).unwrap_or_default();
                 ("Delete layer?", format!("Delete \"{name}\" and its mask? You can undo this with Cmd+Z."), "Delete")
             }
             Confirm::ClearMask(_) => ("Clear mask?", "Clear the entire mask? You can undo this with Cmd+Z.".to_owned(), "Clear"),
@@ -84,8 +162,14 @@ impl App {
         self.panels.confirm = None;
         if !confirmed { return; }
         match confirm {
-            Confirm::DeleteLayer(id) => { if self.layers.iter().any(|l| l.settings.id == id) && self.layers.len() > 1 { self.delete_layer(id); } }
-            Confirm::ClearMask(id) => { if let Some(layer) = self.layers.iter_mut().find(|l| l.settings.id == id) { layer.mask.clear(); } }
+            Confirm::DeleteLayer(id) => {
+                if self.layers.get(id).is_some() && self.layers.can_delete() {
+                    self.delete_layer(id);
+                }
+            }
+            Confirm::ClearMask(id) => {
+                if let Some(layer) = self.layers.get_mut(id) { layer.mask.clear(); }
+            }
         }
     }
 
@@ -97,19 +181,20 @@ impl App {
             crate::theme::name_button(&expand_button, "Show Layers panel");
             if expand_button.clicked() { expand = true; }
             ui.add_space(4.0);
+            let selected_id = self.layers.selected_id();
             for index in (0..self.layers.len()).rev() {
                 let id = self.layers[index].settings.id;
                 let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
                 crate::theme::name_button(&response, &format!("Select {}", self.layers[index].settings.name));
                 let painter = ui.painter();
                 let visible = self.layers[index].settings.visible;
-                painter.rect_filled(rect, 4.0, if self.selected == id { ui.visuals().selection.bg_fill } else { ui.visuals().faint_bg_color });
+                painter.rect_filled(rect, 4.0, if selected_id == id { ui.visuals().selection.bg_fill } else { ui.visuals().faint_bg_color });
                 if !paint_thumb(ui, rect.shrink(3.0), self.thumbs.get(id), visible) {
                     // No glow rendered yet: stack position (top = highest).
                     let color = if visible { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
                     painter.text(rect.center(), egui::Align2::CENTER_CENTER, (index + 1).to_string(), egui::FontId::proportional(13.0), color);
                 }
-                if response.on_hover_text(&self.layers[index].settings.name).clicked() { self.selected = id; }
+                if response.on_hover_text(&self.layers[index].settings.name).clicked() { self.layers.select(id); }
                 ui.add_space(2.0);
             }
         });
@@ -119,7 +204,7 @@ impl App {
     /// Right-side Layers panel. Returns true when the user asks to collapse it.
     pub(crate) fn layer_controls(&mut self, ui: &mut egui::Ui) -> bool {
         let mut collapse = false;
-        let index = self.selected_index();
+        let index = self.layers.selected_index();
         ui.horizontal(|ui| {
             ui.small(egui::RichText::new("LAYERS").color(ui.visuals().weak_text_color()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -132,7 +217,7 @@ impl App {
                 let collapse_button = ui.add(egui::Button::new("›").min_size(icon)).on_hover_text("Collapse the Layers panel");
                 crate::theme::name_button(&collapse_button, "Collapse Layers panel");
                 if collapse_button.clicked() { collapse = true; }
-                let delete = ui.add_enabled(self.layers.len() > 1, egui::Button::new("×").min_size(icon)).on_hover_text("Delete selected layer; edited layers ask for confirmation");
+                let delete = ui.add_enabled(self.layers.can_delete(), egui::Button::new("×").min_size(icon)).on_hover_text("Delete selected layer; edited layers ask for confirmation");
                 crate::theme::name_button(&delete, "Delete layer");
                 if delete.clicked() {
                     let layer = &self.layers[index];
@@ -153,21 +238,19 @@ impl App {
                 if duplicate.clicked() {
                     let id = self.history.next_id();
                     let layer = self.layers[index].duplicate(id);
-                    self.layers.insert(index + 1, layer);
-                    self.selected = id;
+                    self.layers.insert_after(index, layer);
                 }
                 let add = ui.add(egui::Button::new(egui::RichText::new("+").size(16.0)).min_size(icon)).on_hover_text("Add a new effect layer above the selected layer");
                 crate::theme::name_button(&add, "Add layer");
                 if add.clicked() {
                     let id = self.history.next_id();
                     let mut layer = Layer::new(id, format!("Layer {id}"));
-                    if let Some(picture) = &self.picture {
-                        layer.settings.params.hdr32 = picture.depth == moya_io::SampleDepth::F32;
+                    if let Some(doc) = &self.doc {
+                        layer.settings.params.hdr32 = doc.meta.depth == moya_io::SampleDepth::F32;
                         if layer.settings.params.hdr32 { layer.settings.params.gamma = 1.0; }
-                        layer.mask.reset(picture.width, picture.height);
+                        layer.mask.reset(doc.meta.width, doc.meta.height);
                     }
-                    self.layers.insert(index + 1, layer);
-                    self.selected = id;
+                    self.layers.insert_after(index, layer);
                 }
             });
         });
@@ -177,6 +260,7 @@ impl App {
             // Reserve the selected layer's blend, opacity and input controls below the list.
             let list_height = (ui.available_height() - 126.0).max(72.0);
             let mut rows: Vec<(usize, egui::Rect)> = Vec::with_capacity(self.layers.len());
+            let host_is_float = self.doc.as_ref().is_some_and(|doc| doc.meta.depth == moya_io::SampleDepth::F32);
             egui::ScrollArea::vertical().id_salt("layer_list").max_height(list_height).auto_shrink([false, true]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for index in (0..self.layers.len()).rev() {
@@ -184,7 +268,7 @@ impl App {
                     ui.push_id(id, |ui| {
                         let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 46.0), egui::Sense::hover());
                         rows.push((index, rect));
-                        if self.selected == id {
+                        if self.layers.selected_id() == id {
                             ui.painter().rect_filled(rect.shrink(1.0), 6.0, crate::theme::ACCENT.gamma_multiply(0.12));
                             ui.painter().rect_stroke(rect.shrink(1.0), 6.0, egui::Stroke::new(1.0, crate::theme::ACCENT), egui::StrokeKind::Inside);
                         }
@@ -207,7 +291,7 @@ impl App {
                         let name_rect = egui::Rect::from_min_max(rect.min + egui::vec2(48.0, 6.0), egui::pos2(content_rect.right(), rect.top() + 24.0));
                         let hint_rect = egui::Rect::from_min_max(egui::pos2(name_rect.left(), rect.top() + 24.0), egui::pos2(content_rect.right(), rect.bottom() - 6.0));
                         let blend = match self.layers[index].settings.blend {
-                            LayerBlend::Auto if self.picture.as_ref().is_some_and(|picture| picture.depth == moya_io::SampleDepth::F32) => "Linear Dodge",
+                            LayerBlend::Auto if host_is_float => "Linear Dodge",
                             LayerBlend::Auto | LayerBlend::Screen => "Screen",
                             LayerBlend::LinearDodge => "Linear Dodge",
                             LayerBlend::Lighten => "Lighten",
@@ -216,38 +300,46 @@ impl App {
                         let hint = format!("{blend} · {:.0}%{}", self.layers[index].settings.opacity * 100.0,
                             if !self.layers[index].mask.is_empty() { " · mask" } else { "" });
                         paint_left(ui, hint_rect, &hint, 10.5, ui.visuals().weak_text_color());
-                        if let Some((_, name)) = self.panels.layer_rename.as_mut().filter(|(renaming, _)| *renaming == id) {
+                        if let LayerListMode::Renaming { id: renaming, draft } = &mut self.panels.layer_mode
+                            && *renaming == id
+                        {
                             let edit_rect = name_rect.shrink2(egui::vec2(0.0, 2.0));
-                            let edit = ui.put(edit_rect, egui::TextEdit::singleline(name).id(ui.make_persistent_id("layer_name")).desired_width(edit_rect.width()));
+                            let edit = ui.put(edit_rect, egui::TextEdit::singleline(draft).id(ui.make_persistent_id("layer_name")).desired_width(edit_rect.width()));
                             let commit = edit.lost_focus() || ui.input(|input| input.key_pressed(egui::Key::Enter));
                             if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-                                self.panels.layer_rename = None;
+                                self.panels.layer_mode = LayerListMode::Idle;
                             } else if commit {
-                                if !name.trim().is_empty() { self.layers[index].settings.name = name.trim().into(); }
-                                self.panels.layer_rename = None;
+                                if !draft.trim().is_empty() { self.layers[index].settings.name = draft.trim().into(); }
+                                self.panels.layer_mode = LayerListMode::Idle;
                             }
                         } else {
                             let row = ui.interact(content_rect, ui.make_persistent_id("layer_select"), egui::Sense::click_and_drag())
                                 .on_hover_text(format!("{}\n{hint}\nSelect layer; double-click to rename", self.layers[index].settings.name));
                             crate::theme::name_button(&row, &format!("{}, {hint}", self.layers[index].settings.name));
                             paint_left(ui, name_rect, &self.layers[index].settings.name, 13.0, text_color);
-                            if row.clicked() { self.selected = id; }
-                            if row.drag_started() { self.panels.layer_drag = Some(id); self.selected = id; }
+                            if row.clicked() { self.layers.select(id); }
+                            if row.drag_started() {
+                                self.panels.layer_mode = LayerListMode::Dragging { id };
+                                self.layers.select(id);
+                            }
                             row.context_menu(|ui| {
                                 if ui.selectable_label(self.solo_layer == Some(id), "Solo").clicked() {
                                     self.solo_layer = if self.solo_layer == Some(id) { None } else { Some(id) };
                                     ui.close();
                                 }
                                 if ui.button("Rename").clicked() {
-                                    self.panels.layer_rename = Some((id, self.layers[index].settings.name.clone()));
+                                    self.panels.layer_mode = LayerListMode::Renaming {
+                                        id,
+                                        draft: self.layers[index].settings.name.clone(),
+                                    };
                                     ui.close();
                                 }
                                 if ui.add_enabled(index + 1 < self.layers.len(), egui::Button::new("Up")).clicked() {
-                                    reorder_layer(&mut self.layers, index, index + 1);
+                                    self.layers.reorder(index, index + 1);
                                     ui.close();
                                 }
                                 if ui.add_enabled(index > 0, egui::Button::new("Down")).clicked() {
-                                    reorder_layer(&mut self.layers, index, index - 1);
+                                    self.layers.reorder(index, index - 1);
                                     ui.close();
                                 }
                                 ui.separator();
@@ -257,8 +349,11 @@ impl App {
                                 }
                             });
                             if row.double_clicked() {
-                                self.selected = id;
-                                self.panels.layer_rename = Some((id, self.layers[index].settings.name.clone()));
+                                self.layers.select(id);
+                                self.panels.layer_mode = LayerListMode::Renaming {
+                                    id,
+                                    draft: self.layers[index].settings.name.clone(),
+                                };
                                 ui.memory_mut(|memory| memory.request_focus(ui.make_persistent_id("layer_name")));
                             }
                         }
@@ -266,7 +361,7 @@ impl App {
                 }
             });
             // Drag-to-reorder: the dragged layer takes the slot of the row under the pointer.
-            if let Some(dragged) = self.panels.layer_drag {
+            if let LayerListMode::Dragging { id: dragged } = self.panels.layer_mode {
                 let pointer = ui.input(|input| input.pointer.interact_pos());
                 let target = pointer.filter(|p| ui.clip_rect().contains(*p)).and_then(|p| {
                     rows.iter().find(|(_, r)| r.contains(p)).copied()
@@ -276,21 +371,21 @@ impl App {
                 }
                 if ui.input(|input| input.pointer.any_released() || !input.pointer.any_down()) {
                     if let (Some((to, _)), Some(from)) = (target, self.layers.iter().position(|layer| layer.settings.id == dragged)) {
-                        reorder_layer(&mut self.layers, from, to);
+                        self.layers.reorder(from, to);
                     }
-                    self.panels.layer_drag = None;
+                    self.panels.layer_mode = LayerListMode::Idle;
                 }
             }
-            let index = self.selected_index();
-            choice(ui, "Layer blend", &mut self.layers[index].settings.blend, &[
+            let selected = self.layers.selected_mut();
+            choice(ui, "Layer blend", &mut selected.settings.blend, &[
                 (LayerBlend::Auto, "Auto"), (LayerBlend::Screen, "Screen"),
                 (LayerBlend::LinearDodge, "Linear Dodge"), (LayerBlend::Lighten, "Lighten"),
                 (LayerBlend::Normal, "Normal"),
             ]);
-            slider_row(ui, &mut self.layers[index].settings.opacity, &SliderSpec { slot: 200, label: "Opacity", min: 0.0, max: 1.0, default: 1.0, step: 0.01, decimals: 2, tooltip: "Layer glow opacity; does not change its saved effect settings" });
+            slider_row(ui, &mut selected.settings.opacity, &RowSpec { id: UiSliderId::LayerOpacity, label: "Opacity", min: 0.0, max: 1.0, default: 1.0, step: 0.01, decimals: 2, tooltip: "Layer glow opacity; does not change its saved effect settings" });
             ui.horizontal(|ui| {
                 ui.label("Input").on_hover_text("Original: take light from the source image. Below: take light from the composite of the layers below this one.");
-                crate::theme::segmented(ui, &mut self.layers[index].settings.input, &[
+                crate::theme::segmented(ui, &mut selected.settings.input, &[
                     (LayerInput::Original, "Original"), (LayerInput::Below, "Below"),
                 ]).on_hover_text("Original: take light from the source image. Below: take light from the composite of the layers below this one.");
             });
@@ -299,7 +394,8 @@ impl App {
     }
 
     pub(crate) fn controls(&mut self, ui: &mut egui::Ui) {
-        let index = self.selected_index();
+        let index = self.layers.selected_index();
+        let selected_id = self.layers.selected_id();
         self.hover_params = None;
         if let Some(warning) = &self.panels.preset_load_warning {
             ui.colored_label(Color32::YELLOW, warning);
@@ -312,8 +408,17 @@ impl App {
         let mask_on = self.layers[index].mask.enabled && !self.layers[index].mask.is_empty();
         let mut reset = false;
         ui.horizontal(|ui| {
-            crate::theme::segmented_badged(ui, &mut self.panels.tab, &[(0, "Main"), (1, "Effects"), (2, "Mask"), (3, "Presets")],
-                |tab| (tab == 1 && effects_on) || (tab == 2 && mask_on));
+            crate::theme::segmented_badged(
+                ui,
+                &mut self.panels.tab,
+                &[
+                    (ControlTab::Main, "Main"),
+                    (ControlTab::Effects, "Effects"),
+                    (ControlTab::Mask, "Mask"),
+                    (ControlTab::Presets, "Presets"),
+                ],
+                |tab| (tab == ControlTab::Effects && effects_on) || (tab == ControlTab::Mask && mask_on),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let widgets = &mut ui.visuals_mut().widgets;
                 widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
@@ -322,12 +427,12 @@ impl App {
                     .on_hover_text("Restore the selected layer's default settings and turn its mask off; undo with Cmd+Z").clicked();
             });
         });
-        if reset { self.reset_layer(self.selected); }
+        if reset { self.reset_layer(selected_id); }
         ui.add_space(2.0);
         match self.panels.tab {
-            0 => {
+            ControlTab::Main => {
                 if crate::theme::section(ui, "Input", None, "") {
-                    self.sliders(ui, &[0]);
+                    self.sliders(ui, &[SliderId::Threshold]);
                     choice_with(ui, "Transition", &mut self.layers[index].settings.params.transition, &[(Transition::Soft, "Soft"), (Transition::Precise, "Precise")],
                         "Soft: light fades in gradually above the threshold. Precise: a hard cut, only pixels brighter than the threshold glow.");
                     let old = self.layers[index].settings.params.highlights;
@@ -336,13 +441,15 @@ impl App {
                     let highlights = self.layers[index].settings.params.highlights;
                     if old != highlights { self.layers[index].settings.params.set_highlights(highlights); }
                 }
-                if crate::theme::section(ui, "Glow", None, "") { self.sliders(ui, &[4, 5, 6, 2]); }
+                if crate::theme::section(ui, "Glow", None, "") {
+                    self.sliders(ui, &[SliderId::Radius, SliderId::Exposure, SliderId::Gamma, SliderId::MainOpacity]);
+                }
                 let mut on = self.layers[index].settings.params.colorize;
                 let open = crate::theme::section(ui, "Color", None, "");
                 if open {
                     if crate::theme::switch_row(ui, "Colorize", &mut on, "Tint the glow with one hue").changed() { self.layers[index].settings.params.set_colorize(on); }
                     if self.layers[index].settings.params.colorize { glow_color_field(ui, &mut self.layers[index].settings.params); }
-                    self.sliders(ui, &[11, 12]);
+                    self.sliders(ui, &[SliderId::Hue, SliderId::Saturation]);
                 }
                 if crate::theme::section(ui, "Processing", None, "Options that change how the glow is computed") {
                     let params = &mut self.layers[index].settings.params;
@@ -355,66 +462,102 @@ impl App {
                 }
                 // Rarely needed shaping controls; collapsed by default, with a count of edited
                 // values on the header so changes made here never go unnoticed.
-                const ADVANCED: [usize; 5] = [1, 3, 46, 32, 36];
+                const ADVANCED: [SliderId; 5] = [
+                    SliderId::DrCompression,
+                    SliderId::CoreOpacity,
+                    SliderId::GlowIterations,
+                    SliderId::AspectRatio,
+                    SliderId::AspectRotation,
+                ];
                 let changed = {
-                    let params = &mut self.layers[index].settings.params;
-                    let specs = params.slider_specs();
-                    ADVANCED.iter().filter(|&&slot| specs.iter().find(|spec| spec.slot == slot)
-                        .is_some_and(|spec| (*slider_value(params, slot) - spec.default).abs() > 0.00001)).count()
+                    let params = &self.layers[index].settings.params;
+                    ADVANCED.iter().filter(|&&id| {
+                        let spec = params.slider_spec(id);
+                        (params.slider(id) - spec.default).abs() > 0.00001
+                    }).count()
                 };
                 let note = if changed == 0 { String::new() } else { format!("{changed} changed") };
                 if crate::theme::section_with(ui, "Advanced", None, "DR compression, core opacity, iterations and aspect", false, &note) {
                     self.sliders(ui, &ADVANCED);
                 }
             }
-            1 => {
+            ControlTab::Effects => {
                 if section(ui, "Glare", &mut self.layers[index].settings.params.glare_on, "Add diffraction streaks around bright light") {
                     crate::theme::switch_row(ui, "Protect core", &mut self.layers[index].settings.params.protect_core, "Darkens the glare where the glow is brightest, so the streaks don't wash out the light's core.");
                     choice(ui, "Rays", &mut self.layers[index].settings.params.glare_rays, &[(GlareRays::Two, "2"), (GlareRays::Four, "4"), (GlareRays::Six, "6")]);
                     choice(ui, "Blend", &mut self.layers[index].settings.params.glare_blend, &[(GlareBlend::ColorDodge, "Color Dodge"), (GlareBlend::LinearDodge, "Linear Dodge")]);
-                    self.sliders(ui, &[7, 8, 9, 10, 31, 45]);
+                    self.sliders(ui, &[
+                        SliderId::GlareLength,
+                        SliderId::GlareOpacity,
+                        SliderId::GlareRotation,
+                        SliderId::GlareDetail,
+                        SliderId::GlareSharpness,
+                        SliderId::GlareGamma,
+                    ]);
                 }
                 let mut spectrum = self.layers[index].settings.params.spectrum_mix > 0.0;
                 let was_on = spectrum;
                 let open = section(ui, "Spectrum", &mut spectrum, "Mix a colored spectrum into glare");
                 if was_on != spectrum {
-                    if spectrum { self.layers[index].settings.params.spectrum_mix = self.panels.spectrum_mix.get(&self.selected).copied().unwrap_or(50.0); }
+                    if spectrum { self.layers[index].settings.params.spectrum_mix = self.panels.spectrum_mix.get(&selected_id).copied().unwrap_or(50.0); }
                     else {
-                        self.panels.spectrum_mix.insert(self.selected, self.layers[index].settings.params.spectrum_mix);
+                        self.panels.spectrum_mix.insert(selected_id, self.layers[index].settings.params.spectrum_mix);
                         self.layers[index].settings.params.spectrum_mix = 0.0;
                     }
                 }
                 if open {
                     choice(ui, "Blend", &mut self.layers[index].settings.params.spectrum_blend, &[(SpectrumBlend::Overlay, "Overlay"), (SpectrumBlend::SoftLight, "Soft Light"), (SpectrumBlend::Multiply, "Multiply")]);
-                    self.sliders(ui, &[13, 14, 15, 16]);
+                    self.sliders(ui, &[
+                        SliderId::SpectrumMix,
+                        SliderId::SpectrumFrequency,
+                        SliderId::SpectrumBlur,
+                        SliderId::SpectrumSaturation,
+                    ]);
                 }
                 if section(ui, "Chromatic Aberration", &mut self.layers[index].settings.params.ca_on, "Separate the color channels") {
                     crate::theme::switch_row(ui, "Mix over glow", &mut self.layers[index].settings.params.ca_mix, "Lightens the shifted channels over the image instead of replacing them, so the original colors stay under the fringes.");
                     choice(ui, "Type", &mut self.layers[index].settings.params.ca_type, &[(CaType::Offset, "Offset"), (CaType::Center, "Center")]);
                     choice(ui, "Channels", &mut self.layers[index].settings.params.ca_channels, &[(CaChannels::Rgb, "RGB"), (CaChannels::Bgr, "BGR"), (CaChannels::MagentaGreen, "Magenta / Green"), (CaChannels::YellowBlue, "Yellow / Blue"), (CaChannels::RedCyan, "Red / Cyan")]);
-                    self.sliders(ui, &[17, 28, 29, 35]);
+                    self.sliders(ui, &[
+                        SliderId::CaDistance,
+                        SliderId::CaBlur,
+                        SliderId::CaDirection,
+                        SliderId::CaIntensity,
+                    ]);
                 }
                 if section(ui, "Moya Rays", &mut self.layers[index].settings.params.rays_on, "Add rays radiating from a chosen origin") {
-                    ui.toggle_value(&mut self.set_center, "Click preview to set center").on_hover_text("Click a point on the image to place the rays origin");
-                    self.sliders(ui, &[38, 39, 40, 41, 42]);
+                    let mut picking = matches!(self.canvas.gesture, CanvasGesture::PickRaysCenter);
+                    if ui.toggle_value(&mut picking, "Click preview to set center")
+                        .on_hover_text("Click a point on the image to place the rays origin")
+                        .changed()
+                    {
+                        self.canvas.end_active_stroke(&mut self.layers);
+                        self.canvas.gesture = if picking { CanvasGesture::PickRaysCenter } else { CanvasGesture::Idle };
+                    }
+                    self.sliders(ui, &[
+                        SliderId::RaysCenterX,
+                        SliderId::RaysCenterY,
+                        SliderId::RaysSpacing,
+                        SliderId::RaysSamples,
+                        SliderId::RaysFalloff,
+                    ]);
                 }
             }
-            2 => self.mask_controls(ui),
-            _ => self.preset_controls(ui),
+            ControlTab::Mask => self.mask_controls(ui),
+            ControlTab::Presets => self.preset_controls(ui),
         }
     }
 
-    fn sliders(&mut self, ui: &mut egui::Ui, slots: &[usize]) {
-        let index = self.selected_index();
-        let specs = self.layers[index].settings.params.slider_specs();
-        for slot in slots {
-            let Some(spec) = specs.iter().find(|spec| spec.slot == *slot) else { continue; };
-            slider_row(ui, slider_value(&mut self.layers[index].settings.params, *slot), spec);
+    fn sliders(&mut self, ui: &mut egui::Ui, ids: &[SliderId]) {
+        let params = &mut self.layers.selected_mut().settings.params;
+        for &id in ids {
+            let spec = RowSpec::from(params.slider_spec(id));
+            slider_row(ui, params.slider_mut(id), &spec);
         }
     }
 
     fn mask_controls(&mut self, ui: &mut egui::Ui) {
-        let index = self.selected_index();
+        let index = self.layers.selected_index();
         if crate::theme::section(ui, "Mask", Some(&mut self.layers[index].mask.enabled),
             "Enable the mask: white pixels mark where light is taken from") {
             ui.horizontal(|ui| {
@@ -444,9 +587,9 @@ impl App {
                 }
                 match self.layers[index].mask.tool {
                     Tool::Brush | Tool::Eraser => {
-                        slider_row(ui, &mut self.layers[index].mask.brush.size, &SliderSpec { slot: 100, label: "Size", min: 1.0, max: 500.0, default: 30.0, step: 1.0, decimals: 0, tooltip: "Brush radius in image pixels; [ / ] changes size" });
-                        slider_row(ui, &mut self.layers[index].mask.brush.hardness, &SliderSpec { slot: 101, label: "Hardness", min: 0.0, max: 1.0, default: 0.75, step: 0.01, decimals: 2, tooltip: "Solid inner radius; Shift+[ / ] changes hardness by 10%" });
-                        slider_row(ui, &mut self.layers[index].mask.brush.opacity, &SliderSpec { slot: 102, label: "Opacity", min: 0.0, max: 1.0, default: 1.0, step: 0.01, decimals: 2, tooltip: "Maximum coverage per stroke; overlapping dabs do not build up" });
+                        slider_row(ui, &mut self.layers[index].mask.brush.size, &RowSpec { id: UiSliderId::BrushSize, label: "Size", min: 1.0, max: 500.0, default: 30.0, step: 1.0, decimals: 0, tooltip: "Brush radius in image pixels; [ / ] changes size" });
+                        slider_row(ui, &mut self.layers[index].mask.brush.hardness, &RowSpec { id: UiSliderId::BrushHardness, label: "Hardness", min: 0.0, max: 1.0, default: 0.75, step: 0.01, decimals: 2, tooltip: "Solid inner radius; Shift+[ / ] changes hardness by 10%" });
+                        slider_row(ui, &mut self.layers[index].mask.brush.opacity, &RowSpec { id: UiSliderId::BrushOpacity, label: "Opacity", min: 0.0, max: 1.0, default: 1.0, step: 0.01, decimals: 2, tooltip: "Maximum coverage per stroke; overlapping dabs do not build up" });
                     }
                     Tool::Gradient => {
                         labeled(ui, "Shape", |ui| {
@@ -466,7 +609,7 @@ impl App {
                     ]).on_hover_text("Overlay: magenta over the image · Mask: grayscale mask only · Off: hidden");
                 });
                 if self.layers[index].mask.view == MaskView::Overlay {
-                    slider_row(ui, &mut self.layers[index].mask.overlay_opacity, &SliderSpec { slot: 103, label: "Overlay", min: 0.0, max: 1.0, default: 0.4, step: 0.01, decimals: 2, tooltip: "Magenta preview opacity; does not change the mask" });
+                    slider_row(ui, &mut self.layers[index].mask.overlay_opacity, &RowSpec { id: UiSliderId::OverlayOpacity, label: "Overlay", min: 0.0, max: 1.0, default: 0.4, step: 0.01, decimals: 2, tooltip: "Magenta preview opacity; does not change the mask" });
                 }
             }
             if crate::theme::section(ui, "Build from image", None, "Generate a mask from the source image or load an existing mask") {
@@ -476,11 +619,11 @@ impl App {
                     (Combine::Subtract, "Subtract"),
                     (Combine::Intersect, "Intersect"),
                 ]);
-                slider_row(ui, &mut self.layers[index].mask.lum_range[0], &SliderSpec { slot: 104, label: "Lum. low", min: 0.0, max: 1.0, default: 0.0, step: 0.01, decimals: 2, tooltip: "Luminosity at or below this value is excluded; ramps linearly up to the high value" });
+                slider_row(ui, &mut self.layers[index].mask.lum_range[0], &RowSpec { id: UiSliderId::LumLow, label: "Lum. low", min: 0.0, max: 1.0, default: 0.0, step: 0.01, decimals: 2, tooltip: "Luminosity at or below this value is excluded; ramps linearly up to the high value" });
                 self.layers[index].mask.lum_range[0] = self.layers[index].mask.lum_range[0].min(self.layers[index].mask.lum_range[1]);
-                slider_row(ui, &mut self.layers[index].mask.lum_range[1], &SliderSpec { slot: 105, label: "Lum. high", min: 0.0, max: 1.0, default: 1.0, step: 0.01, decimals: 2, tooltip: "Luminosity above this value is fully selected" });
+                slider_row(ui, &mut self.layers[index].mask.lum_range[1], &RowSpec { id: UiSliderId::LumHigh, label: "Lum. high", min: 0.0, max: 1.0, default: 1.0, step: 0.01, decimals: 2, tooltip: "Luminosity above this value is fully selected" });
                 self.layers[index].mask.lum_range[1] = self.layers[index].mask.lum_range[1].max(self.layers[index].mask.lum_range[0]);
-                ui.add_enabled_ui(self.picture.is_some(), |ui| {
+                ui.add_enabled_ui(self.doc.is_some(), |ui| {
                     let built = button_grid(ui, &[
                         ("Luminosity", "Build from image luminance using the low/high range"),
                         ("Transparency", "Build from the image alpha channel"),
@@ -488,24 +631,27 @@ impl App {
                         ("Load image…", "Load an image as a mask, resampled to the current image size"),
                     ], 2);
                     match built {
-                        Some(3) => if let Some(path) = rfd::FileDialog::new().pick_file() { self.request_load(&path, true); },
-                        Some(choice) => if let Some(renderer) = &self.renderer {
+                        Some(3) => if let Some(path) = rfd::FileDialog::new().pick_file() {
+                            let layer_id = self.layers.selected_id();
+                            self.request_mask_load(&path, layer_id);
+                        },
+                        Some(choice) => if let Some(doc) = &self.doc {
                             let kind = [MaskKind::Luminosity, MaskKind::Transparency, MaskKind::Outlines][choice];
-                            self.layers[index].mask.build(&self.gpu, renderer.source(), kind);
+                            self.layers[index].mask.build(&self.gpu, doc.renderer.source(), kind);
                         },
                         None => {}
                     }
                 });
             }
             if crate::theme::section(ui, "Refine", None, "Feather, grow, shrink, invert or clear the mask; every operation can be undone") {
-                slider_row(ui, &mut self.layers[index].mask.feather, &SliderSpec { slot: 106, label: "Feather px", min: 0.0, max: 100.0, default: 5.0, step: 0.5, decimals: 1, tooltip: "Blur radius in image pixels; Apply commits the refinement" });
-                slider_row(ui, &mut self.layers[index].mask.grow, &SliderSpec { slot: 107, label: "Grow/Shrink", min: -100.0, max: 100.0, default: 5.0, step: 1.0, decimals: 0, tooltip: "Image pixels: positive expands the selection, negative contracts it" });
+                slider_row(ui, &mut self.layers[index].mask.feather, &RowSpec { id: UiSliderId::Feather, label: "Feather px", min: 0.0, max: 100.0, default: 5.0, step: 0.5, decimals: 1, tooltip: "Blur radius in image pixels; Apply commits the refinement" });
+                slider_row(ui, &mut self.layers[index].mask.grow, &RowSpec { id: UiSliderId::Grow, label: "Grow/Shrink", min: -100.0, max: 100.0, default: 5.0, step: 1.0, decimals: 0, tooltip: "Image pixels: positive expands the selection, negative contracts it" });
                 match button_grid(ui, &[
                     ("Apply feather", "Soften the mask edges using the feather radius"),
                     ("Apply grow", "Expand or contract the mask by the chosen pixel radius"),
                 ], 2) {
                     Some(0) => self.layers[index].mask.apply_feather(&self.gpu),
-                    Some(_) => self.layers[index].mask.apply_grow(&self.gpu),
+                    Some(_) => self.layers[index].mask.apply_grow(),
                     None => {}
                 }
                 match button_grid(ui, &[
@@ -535,7 +681,7 @@ impl App {
     }
 
     fn preset_controls(&mut self, ui: &mut egui::Ui) {
-        let index = self.selected_index();
+        let index = self.layers.selected_index();
         if crate::theme::section(ui, "Save", None, "Save the selected layer's current settings as a preset") {
             ui.horizontal(|ui| {
                 let save_width = 64.0;
@@ -582,14 +728,18 @@ impl App {
             for i in 0..self.panels.presets.len() {
                 ui.push_id(i, |ui| {
                     let row = ui.scope(|ui| {
-                        if let Some((index, name)) = self.panels.rename.as_mut().filter(|(index, _)| *index == i) {
-                            let edit = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+                        if let PresetRowMode::Renaming { index: target, draft } = &mut self.panels.preset_mode
+                            && *target == i
+                        {
+                            let edit = ui.add(egui::TextEdit::singleline(draft).desired_width(f32::INFINITY));
                             let save = ui.button("Save name").clicked() || (edit.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)));
-                            if save && !name.trim().is_empty() {
-                                self.panels.presets[*index].name = name.trim().into();
-                                self.panels.rename = None;
+                            if save && !draft.trim().is_empty() {
+                                self.panels.presets[*target].name = draft.trim().into();
+                                self.panels.preset_mode = PresetRowMode::Idle;
                                 persist = true;
-                            } else if ui.button("Cancel rename").clicked() { self.panels.rename = None; }
+                            } else if ui.button("Cancel rename").clicked() {
+                                self.panels.preset_mode = PresetRowMode::Idle;
+                            }
                         } else {
                             let preset = &self.panels.presets[i];
                             let response = ui
@@ -600,7 +750,10 @@ impl App {
                             if response.clicked() { apply_preset(&mut self.layers, index, preset); }
                             response.context_menu(|ui| {
                                 if ui.button("Rename").clicked() {
-                                    self.panels.rename = Some((i, preset.name.clone()));
+                                    self.panels.preset_mode = PresetRowMode::Renaming {
+                                        index: i,
+                                        draft: preset.name.clone(),
+                                    };
                                     ui.close();
                                 }
                                 if ui.button("Duplicate").clicked() {
@@ -608,20 +761,20 @@ impl App {
                                     ui.close();
                                 }
                                 if ui.button("Delete…").clicked() {
-                                    self.panels.delete = Some(i);
+                                    self.panels.preset_mode = PresetRowMode::ConfirmDelete { index: i };
                                     ui.close();
                                 }
                             });
                         }
-                        if self.panels.delete == Some(i) {
+                        if matches!(self.panels.preset_mode, PresetRowMode::ConfirmDelete { index: target } if target == i) {
                             ui.label("Delete this preset?");
                             ui.horizontal(|ui| {
                                 if ui.button("Confirm delete").clicked() { remove = Some(i); }
-                                if ui.button("Keep preset").clicked() { self.panels.delete = None; }
+                                if ui.button("Keep preset").clicked() { self.panels.preset_mode = PresetRowMode::Idle; }
                             });
                         }
                     });
-                    if row.response.contains_pointer() && self.panels.rename.is_none() && self.panels.delete.is_none() {
+                    if row.response.contains_pointer() && matches!(self.panels.preset_mode, PresetRowMode::Idle) {
                         self.hover_params = Some(self.panels.presets[i].params.clone());
                     }
                 });
@@ -634,8 +787,7 @@ impl App {
         }
         if let Some(i) = remove {
             self.panels.presets.remove(i);
-            self.panels.delete = None;
-            self.panels.rename = None;
+            self.panels.preset_mode = PresetRowMode::Idle;
             self.hover_params = None;
             persist = true;
         }
@@ -706,7 +858,7 @@ mod tint_tests {
     }
 }
 
-fn apply_preset(layers: &mut [Layer], index: usize, preset: &Preset) {
+fn apply_preset(layers: &mut LayerStack, index: usize, preset: &Preset) {
     layers[index].settings.params = preset.params.clone();
 }
 
@@ -742,10 +894,10 @@ fn short_label(label: &str) -> &str {
     }
 }
 
-fn slider_row(ui: &mut egui::Ui, value: &mut f32, spec: &SliderSpec) {
+fn slider_row(ui: &mut egui::Ui, value: &mut f32, spec: &RowSpec) {
     let precision = 10.0_f64.powi(i32::from(spec.decimals));
     let step = (f64::from(spec.step) * precision).round() / precision;
-    ui.push_id(spec.slot, |ui| {
+    ui.push_id(spec.id, |ui| {
         ui.scope(|ui| {
             ui.visuals_mut().selection.bg_fill = crate::theme::ACCENT;
             let changed = (*value - spec.default).abs() > 0.00001;
@@ -821,30 +973,6 @@ fn choice_with<T: Copy + PartialEq>(ui: &mut egui::Ui, label: &str, value: &mut 
     });
 }
 
-fn slider_value(p: &mut Params, slot: usize) -> &mut f32 {
-    match slot {
-        0 => &mut p.threshold, 1 => &mut p.dr_compression, 2 => &mut p.main_opacity,
-        3 => &mut p.core_opacity, 4 => &mut p.radius, 5 => &mut p.exposure,
-        6 => &mut p.gamma, 7 => &mut p.glare_length, 8 => &mut p.glare_opacity,
-        9 => &mut p.glare_rotation, 10 => &mut p.glare_detail, 11 => &mut p.hue,
-        12 => &mut p.saturation, 13 => &mut p.spectrum_mix, 14 => &mut p.spectrum_frequency,
-        15 => &mut p.spectrum_blur, 16 => &mut p.spectrum_saturation, 17 => &mut p.ca_distance,
-        28 => &mut p.ca_blur, 29 => &mut p.ca_direction, 31 => &mut p.glare_sharpness,
-        32 => &mut p.aspect_ratio, 35 => &mut p.ca_intensity, 36 => &mut p.aspect_rotation,
-        38 => &mut p.rays_center[0], 39 => &mut p.rays_center[1], 40 => &mut p.rays_spacing,
-        41 => &mut p.rays_samples, 42 => &mut p.rays_falloff, 45 => &mut p.glare_gamma,
-        46 => &mut p.glow_iterations, _ => unreachable!("non-slider slot"),
-    }
-}
-
-/// `to` is the destination row's final stack index, not an insertion gap.
-fn reorder_layer(layers: &mut Vec<Layer>, from: usize, to: usize) {
-    if from != to {
-        let layer = layers.remove(from);
-        layers.insert(to, layer);
-    }
-}
-
 /// A row with the same 94-px label column as slider rows, then `add` (segmented controls).
 fn labeled(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
     ui.horizontal(|ui| {
@@ -901,19 +1029,19 @@ mod tests {
             (0, 2, [2, 3, 1]), (2, 0, [3, 1, 2]),
             (1, 2, [1, 3, 2]), (1, 0, [2, 1, 3]), (1, 1, [1, 2, 3]),
         ] {
-            let mut layers = vec![Layer::new(1, "One"), Layer::new(2, "Two"), Layer::new(3, "Three")];
-            let mut selected = layers[from].settings.id;
-            let mut history = crate::history::History::new(&layers, selected);
-            history.observe(&mut layers, selected, true);
-            reorder_layer(&mut layers, from, to);
-            history.observe(&mut layers, selected, false);
-            assert_eq!(layers.iter().map(|layer| layer.settings.id).collect::<Vec<_>>(), expected);
-            assert_eq!(history.undo(&mut layers, &mut selected), from != to);
-            assert_eq!(layers.iter().map(|layer| layer.settings.id).collect::<Vec<_>>(), [1, 2, 3]);
+            let layers = vec![Layer::new(1, "One"), Layer::new(2, "Two"), Layer::new(3, "Three")];
+            let selected = layers[from].settings.id;
+            let mut stack = LayerStack::from_layers(layers, Some(selected)).unwrap();
+            let mut history = crate::history::History::new(&stack);
+            history.observe(&mut stack, true);
+            stack.reorder(from, to);
+            history.observe(&mut stack, false);
+            assert_eq!(stack.iter().map(|layer| layer.settings.id).collect::<Vec<_>>(), expected);
+            assert_eq!(history.undo(&mut stack), from != to);
+            assert_eq!(stack.iter().map(|layer| layer.settings.id).collect::<Vec<_>>(), [1, 2, 3]);
             assert!(!history.can_undo());
         }
     }
-
 
     #[test]
     fn idle_slider_rows_preserve_saved_values() {
@@ -922,11 +1050,12 @@ mod tests {
         params.exposure = 1.75;
         let original = params.clone();
         let mut opacity = 0.837;
-        let opacity_spec = SliderSpec { slot: 200, label: "Opacity", min: 0.0, max: 1.0, default: 1.0, step: 0.01, decimals: 2, tooltip: "" };
+        let opacity_spec = RowSpec { id: UiSliderId::LayerOpacity, label: "Opacity", min: 0.0, max: 1.0, default: 1.0, step: 0.01, decimals: 2, tooltip: "" };
         for _ in 0..2 {
             let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
                 for spec in params.slider_specs() {
-                    slider_row(ui, slider_value(&mut params, spec.slot), &spec);
+                    let row = RowSpec::from(spec);
+                    slider_row(ui, params.slider_mut(spec.id), &row);
                 }
                 slider_row(ui, &mut opacity, &opacity_spec);
             });
@@ -937,24 +1066,25 @@ mod tests {
 
     #[test]
     fn preset_changes_only_selected_layer_parameters() {
-        let mut layers = vec![Layer::new(1, "First"), Layer::new(2, "Second")];
-        let original = layers[0].settings.clone();
+        let mut stack = LayerStack::from_layers(vec![Layer::new(1, "First"), Layer::new(2, "Second")], Some(2)).unwrap();
+        let original = stack[0].settings.clone();
         let mut params = Params::default();
         params.radius = 77.0;
         let preset = Preset { name: "Selected only".into(), params };
-        apply_preset(&mut layers, 1, &preset);
-        assert_eq!(layers[0].settings, original);
-        assert_eq!(layers[1].settings.params, preset.params);
-        assert_eq!(layers[1].settings.id, 2);
-        assert_eq!(layers[1].settings.name, "Second");
+        apply_preset(&mut stack, 1, &preset);
+        assert_eq!(stack[0].settings, original);
+        assert_eq!(stack[1].settings.params, preset.params);
+        assert_eq!(stack[1].settings.id, 2);
+        assert_eq!(stack[1].settings.name, "Second");
     }
     #[test]
     fn every_slider_maps_to_its_parameter() {
         let mut params = Params::default();
         for spec in params.slider_specs() {
-            *slider_value(&mut params, spec.slot) = spec.max;
+            *params.slider_mut(spec.id) = spec.max;
+            assert_eq!(params.slider(spec.id), spec.max);
             let slots = params.to_slots();
-            assert_eq!(slots[spec.slot] as f32, spec.max);
+            assert_eq!(slots[spec.slot()] as f32, spec.max);
         }
         assert_eq!(short_label("Glare length"), "Length");
     }
